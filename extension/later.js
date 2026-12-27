@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.0
+// @version      1.1
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -246,28 +246,94 @@ function page() {
   const host = h('div', { id: 'nb-later' });
   const root = host.attachShadow({ mode: 'open' });
   root.append(h('style', { textContent: `
-    :host{all:initial}*{box-sizing:border-box;font-family:inherit}
-    .side,dialog,.toast{font:15px/1.5 Arial,sans-serif;direction:rtl;color:#222}
-    .side{position:fixed;left:0;top:42%;z-index:1020;border:0;border-radius:0 8px 8px 0;background:#2a7ab8;color:#fff;padding:10px 7px;cursor:pointer;writing-mode:vertical-rl;font-size:14px}
-    .side.warn{background:#b3362b}
-    dialog{border:0;border-radius:10px;padding:18px;width:min(520px,94vw);max-height:86vh;overflow:auto;background:#fff;box-shadow:0 8px 40px #0006}
-    dialog::backdrop{background:#0006}
-    h2{font-size:18px;margin:0 0 12px}
-    .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
-    dialog button{border:1px solid #bbb;border-radius:6px;background:#f4f4f4;color:#222;padding:6px 12px;font-size:14px;cursor:pointer}
-    dialog button.main{background:#2a7ab8;border-color:#2a7ab8;color:#fff}
-    button:disabled{opacity:.5}
-    .job{border-top:1px solid #ddd;padding:12px 0}.job b{display:block;overflow-wrap:anywhere}
-    .text{color:#555;white-space:pre-wrap;overflow-wrap:anywhere;max-height:4.5em;overflow:hidden}
-    .bad{color:#b3362b}.good{color:#1d7a3a}
-    input,textarea{width:100%;border:1px solid #bbb;border-radius:6px;padding:8px;font-size:15px;background:#fff;color:#222;margin-top:8px}
-    input[type=datetime-local]{width:auto}textarea{min-height:200px;resize:vertical}a{color:#2a7ab8}
-    .toast{position:fixed;bottom:24px;left:24px;z-index:99999;background:#222;color:#fff;border-radius:8px;padding:12px 18px;max-width:80vw}
+    :host{all:initial}*{box-sizing:border-box;font-family:inherit}[hidden]{display:none!important}
+    :host{--accent:var(--bs-primary,#2a7ab8);--bg:#fff;--ink:#222;--red:color-mix(in srgb,#d12c1f 80%,var(--ink));--green:color-mix(in srgb,#168544 80%,var(--ink));
+      --line:color-mix(in srgb,var(--ink) 15%,var(--bg));--soft:color-mix(in srgb,var(--ink) 5%,var(--bg));--mute:color-mix(in srgb,var(--ink) 68%,var(--bg))}
+    .side,dialog,.toast{font-size:15px;line-height:1.5;direction:rtl;color:var(--ink)}
+    .side{position:fixed;left:14px;bottom:86px;z-index:1020;width:46px;height:46px;border:0;border-radius:50%;background:var(--accent);color:#fff;cursor:pointer;display:grid;place-items:center}
+    .side svg{width:24px;height:24px}
+    .side b{position:absolute;top:-4px;right:-4px;min-width:20px;padding:0 5px;border-radius:10px;background:#c5281c;font-size:12px;line-height:20px}
+    dialog{border:1px solid var(--line);border-radius:14px;padding:0;width:min(640px,94vw);max-height:min(760px,88vh);background:var(--bg);box-shadow:0 12px 48px #0007;overflow:hidden}
+    dialog[open]{display:flex;flex-direction:column}
+    dialog.small{width:min(460px,94vw)}
+    dialog::backdrop{background:#0007}
+    header{display:flex;align-items:center;gap:10px;padding:14px 20px;border-bottom:1px solid var(--line);flex:none}
+    h2{font-size:19px;line-height:1.3;margin:0;font-weight:700}
+    h3{font-size:14px;margin:18px 2px 8px;color:var(--mute);font-weight:700}h3:first-child{margin-top:0}
+    .count{min-width:24px;padding:0 7px;border-radius:12px;background:var(--accent);color:#fff;font-size:13px;line-height:24px;text-align:center}
+    .x{margin-inline-start:auto;width:38px;height:38px;border:0;border-radius:8px;background:none;color:var(--mute);font-size:26px;line-height:1;cursor:pointer}
+    .body{padding:16px 20px 20px;overflow:auto;overscroll-behavior:contain}
+    .job{display:grid;grid-template-columns:78px minmax(0,1fr);gap:14px;padding:14px;border:1px solid var(--line);border-radius:12px;margin-bottom:10px}
+    .job.warn{border-color:var(--red)}
+    .at{text-align:center;align-self:start;padding:8px 4px;border-radius:9px;background:var(--soft);line-height:1.3}
+    .at b{display:block;font-size:20px;direction:ltr}.at span{font-size:13px;color:var(--mute)}
+    .kind{font-size:13px;color:var(--mute)}
+    .title{font-weight:700;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+    .text{color:var(--mute);font-size:14px;margin-top:3px;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow-wrap:anywhere}
+    .state{font-size:14px;margin-top:5px;font-weight:600}.bad{color:var(--red)}.good{color:var(--green)}
+    .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+    .b{min-height:36px;padding:5px 13px;border:1px solid var(--line);border-radius:8px;background:var(--bg);color:var(--ink);font-size:14px;cursor:pointer;text-decoration:none;display:inline-flex;align-items:center}
+    .b:hover,.x:hover{background:var(--soft)}
+    .b.main{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700}.b.main:hover{filter:brightness(.93)}
+    .b.quiet{border-color:transparent;color:var(--red)}.b.sure{background:#c5281c;color:#fff}
+    button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+    button:disabled{opacity:.5;cursor:default}
+    .quick{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px}
+    .quick button{padding:10px 4px;border:1px solid var(--line);border-radius:10px;background:var(--soft);color:var(--ink);cursor:pointer;line-height:1.3;font-size:13px}
+    .quick button:hover{border-color:var(--accent)}.quick b{display:block;font-size:20px;direction:ltr}
+    label{display:block;font-size:14px;font-weight:600;margin-bottom:14px}
+    input,textarea{display:block;width:100%;border:1px solid var(--line);border-radius:8px;padding:9px 11px;font-size:15px;line-height:1.5;font-weight:400;background:var(--bg);color:var(--ink);margin-top:5px}
+    input[type=datetime-local]{width:auto;max-width:100%}textarea{min-height:min(260px,36vh);resize:vertical}
+    .none{text-align:center;color:var(--mute);padding:34px 10px}.none svg{width:42px;height:42px;opacity:.6}.none b{display:block;color:var(--ink);font-size:17px;margin:8px 0 2px}
+    .toast{position:fixed;bottom:24px;left:24px;z-index:99999;background:#222;color:#fff;border-radius:10px;padding:12px 18px;max-width:min(420px,88vw);box-shadow:0 6px 24px #0006}
+    @media(max-width:480px){.quick{grid-template-columns:repeat(2,minmax(0,1fr))}.job{grid-template-columns:minmax(0,1fr);gap:8px}.at{display:flex;gap:8px;align-items:baseline;justify-self:start;padding:3px 12px}.body{padding:12px}}
   ` }));
   for (const k of ['keydown', 'keyup', 'keypress']) host.addEventListener(k, e => e.stopPropagation());
   document.body.append(host);
-  const side = h('button', { className: 'side', type: 'button', onclick: () => showList() });
-  root.append(side);
+  const CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>';
+  const NAME = 'פוסטים ממתינים לשליחה';
+
+  /* ----- האייקון: אחרון בסרגל הצד, גם אחרי כפתורים שסקריפטים אחרים מוסיפים ----- */
+  const side = h('button', { className: 'side', type: 'button', title: NAME, ariaLabel: NAME, hidden: true, innerHTML: CLOCK, onclick: () => showList() }, h('b', { hidden: true }));
+  root.append(side); // רק כשאין בפורום סרגל לשבת בו
+  const icon = h('li', { className: 'nav-item nb-later-icon', title: NAME, innerHTML: `<a class="nav-link d-flex gap-2 justify-content-between align-items-center position-relative" href="#" role="button" aria-label="${NAME}">
+    <span class="d-flex gap-2 align-items-center text-nowrap truncate-open"><span class="position-relative"><i class="fa fa-fw fa-clock-o"></i>
+    <span class="nb-n visible-closed position-absolute top-0 start-100 translate-middle badge rounded-1 bg-primary hidden"></span></span>
+    <span class="nav-text small visible-open fw-semibold">ממתינים</span></span><span class="nb-n visible-open badge rounded-1 bg-primary hidden"></span></a>` });
+  icon.firstElementChild.addEventListener('click', e => { e.preventDefault(); showList(); });
+  const shell = h('ul', { className: 'list-unstyled d-flex flex-column w-100 mt-2 mb-0 nb-later-shell' });
+  const seen = x => x.getClientRects().length > 0;
+  let moves = 0, movedAt = 0;
+  function place() {
+    const menu = [...document.querySelectorAll('[id="logged-in-menu"]')].find(seen);
+    side.hidden = !!menu;
+    if (!menu) return;
+    const bar = menu.closest('.sidebar');
+    icon.classList.toggle('mx-2', !!bar);
+    // יש סקריפטים שמוסיפים כפתור מתחת לרשימה ולא בתוכה
+    const below = !bar ? [] : [...menu.parentElement.children].filter(x => x !== shell && !x.matches('[data-widget-area]') &&
+      (menu.compareDocumentPosition(x) & 4) && seen(x) && (x.matches('a,button') || x.querySelector('a,button,[role="button"],i')));
+    const last = below.pop();
+    const right = last ? icon.parentElement === shell && last.nextElementSibling === shell : icon.parentElement === menu && menu.lastElementChild === icon;
+    if (!right) {
+      if (Date.now() - movedAt > 10e3) { moves = 0; movedAt = Date.now(); }
+      if (++moves > 6 && icon.isConnected) return; // לא מתחרים בלי סוף בסקריפט אחר
+      if (last) { shell.append(icon); last.after(shell); } else { menu.append(icon); shell.remove(); }
+    }
+    // כפתור צף של סקריפט אחר שיושב בדיוק עלינו: יורדים אל מתחתיו
+    icon.style.marginTop = '';
+    for (let i = 0; i < 4; i++) {
+      const a = icon.getBoundingClientRect();
+      let f = document.elementFromPoint && document.elementFromPoint(a.left + a.width / 2, a.top + a.height / 2);
+      while (f && f !== document.body && getComputedStyle(f).position !== 'fixed') f = f.parentElement;
+      if (!f || f === document.body || f === host || f.contains(icon) || f.offsetHeight > 160 || f.offsetWidth > 160 || f.matches('.tooltip,.dropdown-menu')) break;
+      icon.style.marginTop = (parseFloat(icon.style.marginTop) || 0) + f.getBoundingClientRect().bottom - a.top + 8 + 'px';
+    }
+  }
+  const badge = (count, warn) => {
+    icon.querySelectorAll('.nb-n').forEach(b => { b.textContent = count || ''; b.classList.toggle('hidden', !count); b.classList.toggle('bg-danger', warn); b.classList.toggle('bg-primary', !warn); });
+    side.lastElementChild.textContent = count; side.lastElementChild.hidden = !count;
+  };
 
   const toast = (text, ms = 7000) => {
     root.querySelectorAll('.toast').forEach(t => t.remove());
@@ -277,14 +343,37 @@ function page() {
   };
   const plain = s => new DOMParser().parseFromString(String(s || ''), 'text/html').documentElement.textContent;
   const day = d => new Date(d).setHours(0, 0, 0, 0);
-  const when = t => {
+  const date = t => {
     const gap = Math.round((day(t) - day(Date.now())) / 864e5);
     const d = new Date(t);
-    const name = { 0: 'היום', 1: 'מחר', '-1': 'אתמול' }[gap] || d.toLocaleDateString('he-IL', { weekday: 'long', day: 'numeric', month: 'numeric' });
-    return `${name} ב-${d.toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', hour12: false })}`;
+    return { 0: 'היום', 1: 'מחר', '-1': 'אתמול' }[gap] || d.toLocaleDateString('he-IL', { weekday: 'short', day: 'numeric', month: 'numeric' });
   };
+  const when = t => `${date(t)} ב-${clock(t)}`;
   const local = t => { const d = new Date(t); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 16); };
-  const dialog = () => { const d = h('dialog', { onclose: () => d.remove() }); root.append(d); return d; };
+  // צבעים וגופן כמו בפורום, גם בערכת צבעים כהה
+  const paint = () => {
+    const c = getComputedStyle(document.body), of = x => (x.match(/[\d.]+/g) || []).map(Number);
+    const bg = [c.backgroundColor, getComputedStyle(document.documentElement).backgroundColor].find(x => /^rgb/.test(x) && of(x)[3] !== 0);
+    const dark = !!bg && of(bg)[0] * 0.3 + of(bg)[1] * 0.59 + of(bg)[2] * 0.11 < 110;
+    host.style.setProperty('--bg', bg || '#fff');
+    host.style.setProperty('--ink', bg && /^rgb/.test(c.color) ? c.color : '#222');
+    host.style.colorScheme = dark ? 'dark' : 'light';
+    host.style.fontFamily = c.fontFamily || 'Arial, sans-serif';
+  };
+  const dialog = cls => {
+    paint();
+    const d = h('dialog', { className: cls || '', onclose: () => d.remove(), onclick: e => { if (e.target === d && !d.editing) d.close(); } });
+    root.append(d); return d;
+  };
+  const head = (d, text, count) => h('header', {}, h('h2', { textContent: text }), count ? h('span', { className: 'count', textContent: count }) : null,
+    h('button', { type: 'button', className: 'x', textContent: '×', ariaLabel: 'סגירה', onclick: () => d.close() }));
+  const clock = t => new Date(t).toLocaleTimeString('he-IL', { hour: '2-digit', minute: '2-digit', hour12: false });
+  // תקציר בלי סימני העיצוב של הפורום
+  const clean = s => plain(String(s).slice(0, 1500)
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ').replace(/\[([^\]]*)\]\([^)]*\)/g, '$1').replace(/^\s*```.*$/gm, ' ')
+    .replace(/^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d+[.)][ \t]+)+/gm, '').replace(/^[ \t]*(?:[-*_=|:][ \t]*){3,}$/gm, ' ')
+    .replace(/(\*\*|__|~~|`)(.+?)\1/g, '$2').replace(/(^|\s)[*_](\S(?:.*?\S)?)[*_](?=\s|[.,:;!?]|$)/gm, '$1$2').replace(/[ \t]*\|[ \t]*/g, ' ')
+    .replace(/<(?!\/?[a-z])/gi, '&lt;')).replace(/\s+/g, ' ').trim();
   const timeBox = t => h('input', { type: 'datetime-local', value: local(t), min: local(Date.now()), ariaLabel: 'תאריך ושעה' });
   const readTime = box => {
     const t = new Date(box.value).getTime();
@@ -294,14 +383,15 @@ function page() {
 
   function askTime(done) {
     if (!(app.user.uid > 0)) return toast('צריך להתחבר לפורום כדי לתזמן');
-    const d = dialog();
+    const d = dialog('small');
     const pick = t => { d.close(); done(t); };
     const quick = [8, 10, 13, 20].map(hour => { const x = new Date(); x.setHours(hour, 0, 0, 0); if (x <= Date.now()) x.setDate(x.getDate() + 1); return +x; }).sort((a, b) => a - b);
     const box = timeBox(quick[0]);
-    d.append(h('h2', { textContent: 'מתי לשלוח?' }),
-      h('div', { className: 'row' }, ...quick.map(t => h('button', { type: 'button', textContent: when(t), onclick: () => pick(t) }))),
-      h('div', { className: 'row' }, box, h('button', { type: 'button', className: 'main', textContent: 'תזמון', onclick: () => { const t = readTime(box); if (t) pick(t); } }),
-        h('button', { type: 'button', textContent: 'חזרה', onclick: () => d.close() })));
+    d.append(head(d, 'מתי לשלוח?'), h('div', { className: 'body' },
+      h('div', { className: 'quick' }, ...quick.map(t => h('button', { type: 'button', onclick: () => pick(t) }, h('b', { textContent: clock(t) }), date(t)))),
+      h('label', { style: 'margin:18px 0 0' }, 'או בזמן אחר', box),
+      h('div', { className: 'row' }, h('button', { type: 'button', className: 'b main', textContent: 'תזמון', onclick: () => { const t = readTime(box); if (t) pick(t); } }),
+        h('button', { type: 'button', className: 'b', textContent: 'חזרה', onclick: () => d.close() }))));
     d.showModal();
   }
 
@@ -315,13 +405,13 @@ function page() {
 
   /* ----- רשימת הממתינים ----- */
   const mineOnly = async () => (await be('list')).filter(j => Number(j.uid) === Number(app.user.uid)).sort((a, b) => a.at - b.at);
+  const BAD = ['failed', 'late', 'unknown'];
   let panel, awake;
   async function refresh() {
     let jobs;
     try { jobs = await mineOnly(); } catch (e) { return; }
     const open = jobs.filter(j => j.state !== 'sent');
-    side.textContent = open.length ? `ממתינים (${open.length})` : 'ממתינים';
-    side.classList.toggle('warn', open.some(j => ['failed', 'late', 'unknown'].includes(j.state)));
+    badge(open.length, open.some(j => BAD.includes(j.state)));
     if (panel && panel.isConnected && !panel.editing && panel.key !== JSON.stringify(jobs)) draw(jobs);
     // מבקש מהדפדפן לא להרדים את הלשונית כל עוד יש ממתינים
     if (!ext && navigator.locks) {
@@ -336,33 +426,39 @@ function page() {
   function draw(jobs) {
     const p = panel;
     p.editing = false; p.key = JSON.stringify(jobs);
-    const act = (text, fn, cls) => h('button', { type: 'button', textContent: text, className: cls || '', onclick: async e => {
+    const act = (text, fn, cls) => h('button', { type: 'button', textContent: text, className: 'b ' + (cls || ''), onclick: async e => {
       const b = e.currentTarget;
       b.disabled = true;
       try { await fn(b); } catch (x) { toast(x.message); }
       b.disabled = false;
     } });
     const line = j => {
-      const state = { wait: j.at > Date.now() ? 'יישלח ' + when(j.at) : 'ממתין לשליחה', sending: 'בשליחה', sent: 'נשלח ' + when(j.sentAt || j.at), failed: 'לא נשלח', late: `לא נשלח. השעה עברה (${when(j.at)})`, unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת' }[j.state];
-      const box = h('div', { className: 'job' }, h('b', { textContent: (j.route === '/topics' ? 'נושא: ' : 'תגובה ב: ') + j.title }),
-        h('div', { className: { sent: 'good', failed: 'bad', late: 'bad', unknown: 'bad' }[j.state] || '', textContent: state + (j.note ? ` (${j.note})` : '') }),
-        j.data && h('div', { className: 'text', textContent: j.data.content }));
+      const state = { sending: 'בשליחה', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת' }[j.state] || (j.at <= Date.now() ? 'ממתין לשליחה' : '');
+      const bad = BAD.includes(j.state), t = j.sentAt || j.at;
       const row = h('div', { className: 'row' });
       if (j.state === 'sent') {
-        if (j.url) row.append(h('a', { href: j.url, textContent: 'פתיחה' }));
+        if (j.url) row.append(h('a', { className: 'b', href: j.url, textContent: 'פתיחה בפורום' }));
         row.append(act('הסרה מהרשימה', async () => { await be('del', j.id); await refresh(); }));
       } else if (!busy(j)) {
         row.append(act('עריכה ושינוי שעה', () => edit(j)), act('שליחה עכשיו', async b => { b.textContent = 'שולח'; await be('now', j.id); await refresh(); }),
           act('ביטול', async b => {
-            if (!b.sure) { b.sure = true; b.textContent = 'לבטל ולמחוק את הטקסט?'; return; }
+            if (!b.sure) { b.sure = true; b.classList.add('sure'); b.textContent = 'לבטל ולמחוק את הטקסט?'; return; }
             if (!await be('del', j.id)) toast('כבר בשליחה, אי אפשר לבטל');
             await refresh();
-          }));
+          }, 'quiet'));
       }
-      box.append(row); return box;
+      return h('div', { className: 'job' + (bad ? ' warn' : '') }, h('div', { className: 'at' }, h('b', { textContent: clock(t) }), h('span', { textContent: date(t) })),
+        h('div', {}, h('div', { className: 'kind', textContent: j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא' }), h('div', { className: 'title', textContent: j.title }),
+          j.data && h('div', { className: 'text', textContent: clean(j.data.content) }),
+          state || j.note ? h('div', { className: 'state ' + (bad ? 'bad' : j.state === 'sent' ? 'good' : ''), textContent: [state, j.note].filter(Boolean).join('. ') }) : null, row));
     };
-    p.replaceChildren(h('h2', { textContent: 'ממתינים לשליחה' }), ...(jobs.length ? jobs.map(line) : [h('div', { textContent: 'אין פוסטים ממתינים.' })]),
-      h('div', { className: 'row' }, h('button', { type: 'button', textContent: 'סגירה', onclick: () => p.close() })));
+    const part = (name, list) => (list.length ? [h('h3', { textContent: name }), ...list.map(line)] : []);
+    const bad = jobs.filter(j => BAD.includes(j.state)), sent = jobs.filter(j => j.state === 'sent').reverse(), open = jobs.filter(j => !bad.includes(j) && j.state !== 'sent');
+    const at = p.querySelector('.body') ? p.querySelector('.body').scrollTop : 0;
+    const body = h('div', { className: 'body' }, ...part('דורשים החלטה שלך', bad), ...part(bad.length || sent.length ? 'מתוזמנים' : 'לפי סדר השליחה', open), ...part('נשלחו', sent),
+      jobs.length ? null : h('div', { className: 'none', innerHTML: CLOCK }, h('b', { textContent: 'אין פוסטים ממתינים' }), 'בחץ שליד "שליחה" בוחרים "שליחה מאוחר יותר".'));
+    p.replaceChildren(head(p, 'ממתינים לשליחה', bad.length + open.length), body);
+    body.scrollTop = at;
   }
   function edit(j) {
     const p = panel; p.editing = true; p.key = '';
@@ -370,8 +466,9 @@ function page() {
     const title = h('input', { value: j.title, ariaLabel: 'כותרת' });
     const text = h('textarea', { value: j.data.content, dir: 'auto', ariaLabel: 'תוכן' });
     const box = timeBox(Math.max(j.at, Date.now() + 5 * MIN));
-    p.replaceChildren(h('h2', { textContent: isTopic ? 'עריכת נושא' : 'עריכת תגובה ב: ' + j.title }), isTopic ? title : null, text, h('div', { className: 'row' }, box,
-      h('button', { type: 'button', className: 'main', textContent: 'שמירה', onclick: async () => {
+    p.replaceChildren(head(p, isTopic ? 'עריכת נושא' : 'עריכת תגובה'), h('div', { className: 'body' }, isTopic ? h('label', {}, 'כותרת', title) : h('div', { className: 'title', style: 'margin-bottom:12px', textContent: j.title }),
+      h('label', {}, 'תוכן', text), h('label', { style: 'margin:0' }, 'מתי לשלוח', box), h('div', { className: 'row' },
+      h('button', { type: 'button', className: 'b main', textContent: 'שמירה', onclick: async () => {
         const at = readTime(box);
         if (!at) return;
         if (!text.value.trim() || !title.value.trim()) return toast('הכותרת או התוכן ריקים');
@@ -379,7 +476,7 @@ function page() {
           if (!await be('edit', j.id, { at, title: title.value.trim(), content: text.value })) return toast('הפוסט כבר נשלח או בשליחה, והשינוי לא נשמר');
           toast('נשמר. יישלח ' + when(at)); p.editing = false; await refresh();
         } catch (e) { toast(e.message); }
-      } }), h('button', { type: 'button', textContent: 'חזרה', onclick: () => { p.editing = false; refresh(); } })));
+      } }), h('button', { type: 'button', className: 'b', textContent: 'חזרה', onclick: () => { p.editing = false; refresh(); } }))));
   }
 
   /* ----- חיבור לעורך: לוחצים "שליחה" בשביל המשתמש, ותופסים את הבקשה לפני שהיא יוצאת ----- */
@@ -431,6 +528,7 @@ function page() {
   }
 
   function decorate() {
+    place();
     const boxes = document.querySelectorAll('.composer[data-uuid]:not([data-nb-later])');
     if (boxes.length) {
       app.require('composer').then(C => boxes.forEach(el => {
@@ -440,14 +538,14 @@ function page() {
         if (post.action === 'posts.edit') return;
         el.querySelectorAll('.composer-submit').forEach(btn => {
           const go = e => { e.preventDefault(); later(C, uuid, btn); };
-          const clock = () => h('i', { className: 'fa fa-fw fa-clock-o' });
+          const mark = () => h('i', { className: 'fa fa-fw fa-clock-o' });
           const menu = !btn.closest('.mobile-navbar') && btn.parentElement.querySelector('.dropdown-menu');
           if (menu) {
-            menu.append(h('li', {}, h('a', { className: 'dropdown-item rounded-1 nb-later-item', href: '#', role: 'menuitem', onclick: go }, clock(), ' שליחה מאוחר יותר')));
+            menu.append(h('li', {}, h('a', { className: 'dropdown-item rounded-1 nb-later-item', href: '#', role: 'menuitem', onclick: go }, mark(), ' שליחה מאוחר יותר')));
             for (let x = menu; x !== btn.parentElement; x = x.parentElement) x.classList.remove('hidden');
             btn.classList.remove('rounded-1');
           } else {
-            btn.after(h('button', { type: 'button', className: btn.className.replace('composer-submit', 'nb-later-item'), title: 'שליחה מאוחר יותר', onclick: go }, clock()));
+            btn.after(h('button', { type: 'button', className: btn.className.replace('composer-submit', 'nb-later-item'), title: 'שליחה מאוחר יותר', onclick: go }, mark()));
           }
         });
       }));
@@ -487,6 +585,7 @@ function page() {
   let beating = false;
   const safeBeat = async () => { if (beating) return; beating = true; try { await beat(); } finally { beating = false; } };
   setInterval(safeBeat, 15e3);
+  addEventListener('resize', () => setTimeout(place, 300));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) safeBeat(); });
   safeBeat();
 }
