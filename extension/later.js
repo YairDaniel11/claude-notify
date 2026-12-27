@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.4
+// @version      1.5
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -132,7 +132,7 @@ const once = t => { let x = String(t || ''); while (typeOf(x) && typeOf(bare(x))
 let tell = () => {};
 const getJson = async url => {
   const r = await http(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25e3) });
-  if (!r.ok) throw new Error('http ' + r.status);
+  if (!r.ok) throw Object.assign(new Error('http ' + r.status), { status: r.status });
   return r.json();
 };
 
@@ -149,6 +149,21 @@ async function find(job, since) {
     return false;
   } catch (e) { return null; }
 }
+
+/* ---------- תיקון של פוסט קיים: לא דורסים גרסה שלא ראית ---------- */
+const isEdit = j => j.route.startsWith('/posts/');
+const pidOf = j => j.route.split('/')[2];
+const tagsOf = t => (t || []).map(x => String((x && x.value) || x)).sort().join('\n');
+// מה שנמצא עכשיו בפורום. בפוסט הראשון של נושא גם הכותרת והתגיות
+async function look(base, pid, main) {
+  const out = { content: (await getJson(`${base}/api/v3/posts/${pid}/raw`)).response.content.trim(), main: false };
+  if (main === false) return out;
+  const { tid } = (await getJson(`${base}/api/v3/posts/${pid}`)).response;
+  const t = (await getJson(`${base}/api/v3/topics/${tid}`)).response;
+  return String(t.mainPid) === String(pid) ? { ...out, main: true, title: t.titleRaw || t.title, tags: tagsOf(t.tags) } : out;
+}
+const alike = (a, b) => a.content === b.content && (!a.main || (a.title === b.title && a.tags === b.tags));
+const wanted = j => ({ content: j.data.content.trim(), title: once(j.data.title).trim(), tags: tagsOf(j.data.tags) });
 
 // מחזירה true אם באמת פנינו לפורום לשליחה
 async function run(base, id, manual) {
@@ -181,29 +196,44 @@ async function run(base, id, manual) {
     return false;
   }
 
-  const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null, form: null });
+  const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null, form: null, orig: null });
   const doubt = () => end({ state: 'unknown', note: '' });
-  if (job.tried) { // ניסיון קודם נקטע: קודם בודקים אם הגיע
-    const p = await find(job, job.tried);
-    if (p) { await sent(`${base}/post/${p.pid}`); return false; }
-    if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
-    if (!(manual && was === 'unknown')) { await doubt(); return false; }
-  }
+  let cur;
+  if (isEdit(job)) {
+    try { cur = await look(base, pidOf(job), job.orig.main); } catch (e) {
+      if (e.status === 404) await end({ state: 'failed', tried: 0, note: 'הפוסט כבר לא נמצא בפורום' });
+      else await put({ state: back, note: 'לא הצלחתי לבדוק את הפוסט בפורום' });
+      return false;
+    }
+    if (!alike(cur, job.orig) && !(manual && was === 'changed')) {
+      if (alike(cur, wanted(job))) await sent(`${base}/post/${pidOf(job)}`); // כבר הגיע
+      else await end({ state: 'changed', tried: 0, note: '' });
+      return false;
+    }
+    if (!manual && job.tried && job.at && now - job.at > LATE) { await end({ state: 'late', tried: 0, note: '' }); return false; }
+  } else {
+    if (job.tried) { // ניסיון קודם נקטע: קודם בודקים אם הגיע
+      const p = await find(job, job.tried);
+      if (p) { await sent(`${base}/post/${p.pid}`); return false; }
+      if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
+      if (!(manual && was === 'unknown')) { await doubt(); return false; }
+    }
 
-  if (!job.tried && job.check) { // שוחזר מגיבוי: אולי כבר נשלח ממקום אחר
-    const p = await find(job, job.check);
-    if (p) { await sent(`${base}/post/${p.pid}`); return false; }
-    if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
+    if (!job.tried && job.check) { // שוחזר מגיבוי: אולי כבר נשלח ממקום אחר
+      const p = await find(job, job.check);
+      if (p) { await sent(`${base}/post/${p.pid}`); return false; }
+      if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
+    }
   }
 
   // נרשם לפני השליחה, כדי שניסיון שנקטע לא יישלח פעמיים
   const mine = await change(base, id, j =>
-    (j.lease === job.lease && j.lease - Date.now() > 90e3 ? { ...j, tried: Date.now() } : undefined));
+    (j.lease === job.lease && j.lease - Date.now() > 90e3 ? { ...j, tried: Date.now(), ...(cur ? { orig: cur } : {}) } : undefined));
   if (!mine) return false;
   let res, body;
   try {
     res = await http(base + '/api/v3' + job.route, {
-      method: 'POST',
+      method: cur ? 'PUT' : 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json; charset=utf-8', 'x-csrf-token': cfg.csrf_token },
       body: JSON.stringify(job.data.title ? { ...job.data, title: once(job.data.title) } : job.data),
@@ -212,16 +242,26 @@ async function run(base, id, manual) {
     body = await res.json();
   } catch (e) { body = null; }
   const r = body && body.response;
-  if (res && res.ok && r && (r.pid || r.tid || r.queued)) {
-    if (r.queued) await sent('', 'ממתין לאישור מנהל');
-    else await sent(base + (job.data.tid ? `/post/${r.pid}` : `/topic/${r.slug || r.tid}`));
-  } else if (res && res.status >= 400 && res.status < 500 && body && body.status) {
-    // הפורום סירב, ובוודאות לא נשלח. ניסיון נוסף אחד אחרי 3 דקות
-    const note = body.status.message || 'הפורום סירב';
+  // תיקון שנשלח שוב לא יוצר כפילות, ולכן מותר לנסות שוב
+  const again = async note => {
     if (!manual && !job.again) await put({ state: 'wait', tried: 0, again: 1, hold: Date.now() + 3 * MIN, note });
     else await end({ state: 'failed', tried: 0, note });
+  };
+  if (res && res.ok && r && (r.pid || r.tid || r.queued)) {
+    if (r.queued) await sent('', 'ממתין לאישור מנהל');
+    else await sent(base + (cur || job.data.tid ? `/post/${r.pid}` : `/topic/${r.slug || r.tid}`));
+  } else if (res && res.status >= 400 && res.status < 500 && body && body.status) {
+    // הפורום סירב, ובוודאות לא נשלח. ניסיון נוסף אחד אחרי 3 דקות
+    await again(body.status.message || 'הפורום סירב');
   } else {
     await new Promise(f => setTimeout(f, 4000));
+    if (cur) {
+      const now2 = await look(base, pidOf(job), cur.main).catch(() => null);
+      if (!now2) await put({ state: 'sending', note: 'בודק אם התיקון הגיע' });
+      else if (alike(now2, wanted(job))) await sent(`${base}/post/${pidOf(job)}`);
+      else await again('הפורום לא ענה');
+      return true;
+    }
     const p = await find(mine, mine.tried);
     if (p) await sent(`${base}/post/${p.pid}`); else await doubt();
   }
@@ -253,7 +293,7 @@ const ops = {
     return { db: (await all(base)).some(j => j.id === id && same(j)), copy: !bk || !!v && same(JSON.parse(v).j) };
   },
   edit: (base, id, p) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : {
-    ...j, at: p.at, title: p.title, state: p.at ? 'wait' : 'held', note: '', tried: 0, again: 0, hold: 0,
+    ...j, at: p.at, title: p.title, ...(p.orig ? { orig: p.orig } : {}), state: p.at ? 'wait' : 'held', note: '', tried: 0, again: 0, hold: 0,
     data: { ...j.data, content: p.content, ...(j.data.tid ? {} : { title: p.title }) },
   })),
   // העורך המלא: תפיסה (וגם אות חיים), שחרור, תזמון מחדש, ושליחה רגילה מתוכו
@@ -264,7 +304,7 @@ const ops = {
   leave: (base, id, data) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : { ...j, data, state: 'sending', tried: Date.now(), lease: Date.now() + 3 * MIN })),
   left: (base, id, how, url) => change(base, id, j => {
     if (j.state === 'sent') return undefined;
-    if (how === 'sent') return { ...j, state: 'sent', url, note: '', sentAt: Date.now(), data: null, form: null, lease: 0 };
+    if (how === 'sent') return { ...j, state: 'sent', url, note: '', sentAt: Date.now(), data: null, form: null, orig: null, lease: 0 };
     return { ...j, state: how === 'refused' && j.prev ? 'editing' : 'unknown', seen: Date.now(), tried: how === 'refused' ? 0 : j.tried, lease: 0, note: '' };
   }),
   del: (base, id) => change(base, id, j => (busy(j) ? undefined : null)),
@@ -272,7 +312,7 @@ const ops = {
 };
 const said = j => ({
   sent: ['נשלח', j.note], failed: ['השליחה נכשלה', j.note], late: ['השעה עברה ולא נשלח', 'פתח את רשימת הממתינים'],
-  unknown: ['לא ברור אם נשלח', 'בדוק בפורום'],
+  unknown: ['לא ברור אם נשלח', 'בדוק בפורום'], changed: ['הפוסט השתנה בפורום, והתיקון לא נשלח', 'פתח את רשימת הממתינים'],
 }[j.state]);
 
 /* ---------- תוסף: רקע ---------- */
@@ -505,9 +545,10 @@ function page() {
 
   const NOCOPY = '. הגיבוי לא נשמר, אז שמור גם עותק של הטקסט';
   const GONE = 'הגרסה הקודמת של הפוסט כבר נשלחה, ולכן השינוי לא נשמר';
-  const save = async (route, data, title, at, id, form) => {
+  const save = async (route, data, title, at, id, form, orig) => {
     const { timestamp, ...rest } = data; // השעה שלנו קובעת
-    const it = { route, data: rest, form: form || null, title, at, state: at ? 'wait' : 'held' };
+    if (orig && timestamp) rest.timestamp = timestamp;
+    const it = { route, data: rest, ...(orig ? { orig } : {}), form: form || null, title, at, state: at ? 'wait' : 'held' };
     let key = id;
     if (id && (await be('list')).some(j => j.id === id)) {
       if (!await be('renew', id, it)) throw new Error(GONE);
@@ -528,7 +569,7 @@ function page() {
     const list = (await be('list')).sort((a, b) => a.at - b.at);
     return { jobs: list.filter(mine), others: list.filter(j => !mine(j) && j.state !== 'sent'), soon: soon.filter(j => j.state !== 'sent' && !list.some(x => x.id === j.id)) };
   };
-  const BAD = ['failed', 'late', 'unknown'];
+  const BAD = ['failed', 'late', 'unknown', 'changed'];
   let panel, awake;
   async function refresh() {
     let got;
@@ -557,7 +598,7 @@ function page() {
       b.disabled = false;
     } });
     const line = (j, shut) => {
-      const state = { editing: 'פתוח בעורך. לא יישלח עד שתתזמן שוב או תסגור את העורך', sending: 'בשליחה', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת' }[j.state] || (j.state === 'wait' && j.at <= Date.now() ? 'ממתין לשליחה' : '');
+      const state = { editing: 'פתוח בעורך. לא יישלח עד שתתזמן שוב או תסגור את העורך', sending: 'בשליחה', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת', changed: 'הפוסט השתנה בפורום אחרי שתזמנת, ולכן התיקון לא נשלח' }[j.state] || (j.state === 'wait' && j.at <= Date.now() ? 'ממתין לשליחה' : '');
       const bad = BAD.includes(j.state), t = j.sentAt || j.at;
       const row = h('div', { className: 'row' });
       if (shut === true) row.hidden = true;
@@ -574,7 +615,10 @@ function page() {
             toast(ok ? 'נשמר. יישלח ' + when(at) : 'הפוסט כבר נשלח או בשליחה'); refresh();
           }, e => toast(e.message)), true)));
         }
-        row.append(act('עורך מלא ותמונות', () => full(j)), act(held ? 'עריכה' : 'עריכה ושינוי שעה', () => edit(j)), act('שליחה עכשיו', async b => { b.textContent = 'שולח'; await be('now', j.id); await refresh(); }),
+        if (isEdit(j)) row.append(h('a', { className: 'b', href: `${base}/post/${pidOf(j)}`, target: '_blank', textContent: 'הפוסט בפורום' }));
+        row.append(act('עורך מלא ותמונות', () => full(j)), act(held ? 'עריכה' : 'עריכה ושינוי שעה', () => edit(j)), act('שליחה עכשיו', async b => {
+          if (j.state === 'changed' && !b.sure) { b.sure = true; b.classList.add('sure'); b.textContent = 'להחליף את מה שבפורום?'; return; }
+          b.textContent = 'שולח'; await be('now', j.id); await refresh(); }),
           act('ביטול', async b => {
             if (!b.sure) { b.sure = true; b.classList.add('sure'); b.textContent = 'לבטל ולמחוק את הטקסט?'; return; }
             if (!await be('del', j.id)) toast('כבר בשליחה, אי אפשר לבטל');
@@ -582,7 +626,7 @@ function page() {
           }, 'quiet'));
       }
       return h('div', { className: 'job' + (bad ? ' warn' : '') }, t ? h('div', { className: 'at' }, h('b', { textContent: clock(t) }), h('span', { textContent: date(t) })) : h('div', { className: 'at' }, h('span', { textContent: 'בלי שעה' })),
-        h('div', {}, h('div', { className: 'kind', textContent: (j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא') + (shut === true ? ', בחשבון ' + j.slug : '') }), h('div', { className: 'title', textContent: j.title }),
+        h('div', {}, h('div', { className: 'kind', textContent: (isEdit(j) ? 'תיקון לפוסט קיים' : j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא') + (shut === true ? ', בחשבון ' + j.slug : '') }), h('div', { className: 'title', textContent: j.title }),
           j.data && shut !== true && h('div', { className: 'text', textContent: clean(j.data.content) }),
           state || j.note ? h('div', { className: 'state ' + (bad ? 'bad' : j.state === 'sent' ? 'good' : ''), textContent: [state, j.note].filter(Boolean).join('. ') }) : null, row));
     };
@@ -597,11 +641,11 @@ function page() {
   }
   function edit(j) {
     const p = panel; p.editing = true; p.key = '';
-    const isTopic = j.route === '/topics';
+    const isTopic = j.route === '/topics' || (isEdit(j) && j.orig.main);
     const title = h('input', { value: j.title, ariaLabel: 'כותרת' });
     const text = h('textarea', { value: j.data.content, dir: 'auto', ariaLabel: 'תוכן' });
     const box = timeBox(Math.max(j.at, Date.now() + 5 * MIN));
-    p.replaceChildren(head(p, isTopic ? 'עריכת נושא' : 'עריכת תגובה'), h('div', { className: 'body' }, isTopic ? h('label', {}, 'כותרת', title) : h('div', { className: 'title', style: 'margin-bottom:12px', textContent: j.title }),
+    p.replaceChildren(head(p, isEdit(j) ? 'עריכת התיקון' : isTopic ? 'עריכת נושא' : 'עריכת תגובה'), h('div', { className: 'body' }, isTopic ? h('label', {}, 'כותרת', title) : h('div', { className: 'title', style: 'margin-bottom:12px', textContent: j.title }),
       h('label', {}, 'תוכן', text), h('label', { style: 'margin:0' }, 'מתי לשלוח', box), h('div', { className: 'row' },
       h('button', { type: 'button', className: 'b main', textContent: 'שמירה', onclick: () => { const at = readTime(box); if (at) keep(at); } }),
       h('button', { type: 'button', className: 'b', textContent: 'שמירה בלי שעה', onclick: () => keep(0) }),
@@ -609,7 +653,8 @@ function page() {
     async function keep(at) {
       if (!text.value.trim() || !title.value.trim()) return toast('הכותרת או התוכן ריקים');
       try {
-        if (!await be('edit', j.id, { at, title: title.value.trim(), content: text.value })) return toast('הפוסט כבר נשלח או בשליחה, והשינוי לא נשמר');
+        const orig = j.state === 'changed' ? await look(base, pidOf(j)) : null; // ראית שהפוסט השתנה, ובחרת להמשיך
+        if (!await be('edit', j.id, { at, title: title.value.trim(), content: text.value, orig })) return toast('הפוסט כבר נשלח או בשליחה, והשינוי לא נשמר');
         const kept = await be('kept', j.id, at, text.value);
         if (!kept.db) return toast('השמירה נכשלה. העתק את הטקסט ונסה שוב');
         toast((at ? 'נשמר. יישלח ' + when(at) : 'נשמר בלי שעה') + (kept.copy ? '' : NOCOPY)); p.editing = false; await refresh();
@@ -650,15 +695,15 @@ function page() {
       return same(x, f);
     }).every(Boolean);
   };
-  const setType = (el, type) => {
+  // הדרך לבחור את הסוג בבורר של העורך, או null כשאין בורר כזה
+  const typePick = (el, type) => {
     for (const x of fields(el)) {
       if (x.tagName !== 'SELECT') continue;
       const o = [...x.options].find(y => words(y) === type || y.value === type);
-      if (o) { x.value = o.value; fire(x); return true; }
+      if (o) return () => { x.value = o.value; fire(x); };
     }
     const item = clickable(el, type);
-    if (item) item.click();
-    return !!item;
+    return item ? () => item.click() : null;
   };
   // מה שהיה בפוסט המקורי ולא נמצא בבקשה החדשה, אלא אם המשתמש שינה בעצמו
   const OURS = ['uuid', 'handle', 'title', 'content', 'thumb', 'cid', 'tid', 'toPid', 'tags', 'thumbs', 'timestamp', 'isQuestion'];
@@ -678,24 +723,32 @@ function page() {
   const me = crypto.randomUUID();
   async function full(j) {
     const C = await W.app.require('composer');
-    const { data } = j, isTopic = j.route === '/topics';
-    const key = isTopic ? 'cid' : 'tid';
-    if (Object.values(C.posts).some(x => x && x[key] !== undefined && String(x[key]) === String(data[key]))) return toast('יש כבר עורך פתוח באותו מקום. שלח או סגור אותו קודם');
+    const { data } = j, isTopic = j.route === '/topics', fix = isEdit(j);
+    const key = fix ? 'pid' : isTopic ? 'cid' : 'tid', target = fix ? pidOf(j) : data[key];
+    if (Object.values(C.posts).some(x => x && x[key] !== undefined && String(x[key]) === String(target))) return toast('יש כבר עורך פתוח באותו מקום. שלח או סגור אותו קודם');
     if (!await be('hold', j.id, me)) return toast('הפוסט כבר נשלח, בשליחה, או פתוח בעורך בלשונית אחרת');
     if (panel) panel.close();
     const had = new Set(Object.keys(C.posts));
     const wait = async fn => { for (let i = 0; i < 100; i++) { const v = fn(); if (v) return v; await new Promise(f => setTimeout(f, 100)); } return null; };
     try {
-      if (isTopic) C.newTopic({ cid: data.cid, title: data.title, body: data.content, tags: (data.tags || []).map(t => (t && t.value) || t), thumbs: data.thumbs || [] });
+      const orig = fix ? await look(base, target) : null;
+      if (fix) C.editPost({ pid: target, body: data.content, ...(orig.main ? { title: data.title } : {}) });
+      else if (isTopic) C.newTopic({ cid: data.cid, title: data.title, body: data.content, tags: (data.tags || []).map(t => (t && t.value) || t), thumbs: data.thumbs || [] });
       else C.newReply({ tid: data.tid, toPid: data.toPid, title: j.title, body: data.content });
-      const uuid = await wait(() => Object.keys(C.posts).find(u => !had.has(u) && String(C.posts[u][key]) === String(data[key])));
+      const uuid = await wait(() => Object.keys(C.posts).find(u => !had.has(u) && String(C.posts[u][key]) === String(target)));
       if (!uuid) throw new Error('no composer');
-      linked.set(uuid, { id: j.id, at: j.at, data });
+      linked.set(uuid, { id: j.id, at: j.at, data, orig });
       const el = await wait(() => document.querySelector(`.composer[data-uuid="${uuid}"][data-nb-later]`));
       if (!el) throw new Error('no composer');
+      toast(fix && !alike(orig, j.orig) ? 'הפוסט השתנה בפורום מאז שתזמנת. אם תשלח, התיקון שלך יחליף את הגרסה שם' : 'הפוסט מושהה בזמן העריכה. לסיום: שליחה מאוחר יותר, או שליחה', 12e3);
       const text = el.querySelector('textarea'), title = el.querySelector('input.title');
       if (text.value !== data.content) { text.value = data.content; W.jQuery(text).trigger('input'); }
-      if (title) {
+      if (fix && orig.main) { // העורך עולה עם התגיות והתמונות שבפורום, ולא עם אלה שבתיקון
+        const box = W.jQuery(el).find('.tags').first();
+        if (box.tagsinput && Array.isArray(data.tags) && tagsOf(box.tagsinput('items')) !== tagsOf(data.tags)) { box.tagsinput('removeAll'); data.tags.forEach(t => box.tagsinput('add', (t && t.value) || t)); }
+        if (data.thumbs && C.posts[uuid]) C.posts[uuid].thumbs = data.thumbs;
+      }
+      if (title && (!fix || orig.main)) {
         const type = typeOf(data.title), form = j.form;
         // אחרי עריכה ברשימה הכותרת העדכנית היא זו שבפוסט, ולא זו שבתמונת המצב
         const raw = form && typeOf(form.title) !== type ? bare(data.title) : data.title;
@@ -705,11 +758,13 @@ function page() {
         title.value = raw;
         const shown = form && fields(el).some(x => (x.tagName === 'SELECT' ? x.selectedOptions[0] && words(x.selectedOptions[0]) : words(x)) === type);
         if (type && !shown) {
-          title.value = bare(data.title);
-          let found = false;
-          for (let i = 0; i < 25 && !found; i++) { found = setType(el, type); if (!found) await new Promise(f => setTimeout(f, 100)); }
-          if (!found) title.value = data.title; // אין בורר: הסוג נשאר גלוי בכותרת
-          else if (linked.has(uuid)) linked.get(uuid).byControl = true;
+          let pick = null; // עד שנמצא בורר, הסוג נשאר גלוי בכותרת
+          for (let i = 0; i < 25 && !pick; i++) { pick = typePick(el, type); if (!pick) await new Promise(f => setTimeout(f, 100)); }
+          if (pick) {
+            if (typeOf(title.value) === type) title.value = bare(title.value);
+            if (linked.has(uuid)) linked.get(uuid).byControl = true;
+            pick();
+          }
         } else if (shown && linked.has(uuid)) linked.get(uuid).byControl = true;
       }
       const link = linked.get(uuid);
@@ -719,7 +774,6 @@ function page() {
       const ask = data.isQuestion && el.querySelector('[data-action="ask-as-question"]');
       if (ask && !ask.querySelector('.fa-circle-check')) ask.click();
       if (C.posts[uuid]) C.posts[uuid].modified = true;
-      toast('הפוסט מושהה בזמן העריכה. לסיום: שליחה מאוחר יותר, או שליחה');
     } catch (e) {
       for (const [u, x] of linked) if (x.id === j.id) linked.delete(u);
       await be('free', j.id); toast('העורך לא נפתח. הפוסט נשאר ברשימה כמו שהיה');
@@ -737,7 +791,7 @@ function page() {
     let res;
     try { res = await go(); } catch (e) { await be('left', id, 'doubt'); throw e; }
     const body = await res.clone().json().catch(() => null), r = body && body.response;
-    if (res.ok && r) { linked.delete(uuid); await be('left', id, 'sent', r.queued ? '' : base + (data.tid ? `/post/${r.pid}` : `/topic/${r.slug || r.tid}`)); }
+    if (res.ok && r) { linked.delete(uuid); await be('left', id, 'sent', r.queued ? '' : base + (data.tid || data.pid ? `/post/${r.pid}` : `/topic/${r.slug || r.tid}`)); }
     else await be('left', id, res.status >= 400 && res.status < 500 && body && body.status ? 'refused' : 'doubt');
     refresh();
     return res;
@@ -745,15 +799,19 @@ function page() {
 
   /* ----- חיבור לעורך: לוחצים "שליחה" בשביל המשתמש, ותופסים את הבקשה לפני שהיא יוצאת ----- */
   let armed = null; // { uuid, take }
+  const target = (url, method) => {
+    const path = new URL(url, location.href).pathname, kind = String(method || '').toLowerCase();
+    const m = kind === 'post' ? /\/api\/v3(\/topics(?:\/[^/]+)?)$/.exec(path) : kind === 'put' ? /\/api\/v3(\/posts\/\d+)$/.exec(path) : null;
+    return m && m[1];
+  };
   const grab = (url, method, body) => {
-    if (!armed || !/^post$/i.test(method || '')) return null;
-    const m = new URL(url, location.href).pathname.match(/\/api\/v3(\/topics(?:\/[^/]+)?)$/);
-    if (!m) return null;
+    const m = armed && target(url, method);
+    if (!m || m.startsWith('/posts/') !== armed.fix) return null;
     let data;
     try { data = JSON.parse(body); } catch (e) { return Promise.reject(new Error('התזמון נכשל, ודבר לא נשלח')); }
     if (data.uuid && data.uuid !== armed.uuid) return null;
     const { take } = armed; armed = null;
-    return take(m[1], data);
+    return take(m, data);
   };
   const realFetch = W.fetch;
   W.fetch = function (u, o) {
@@ -761,7 +819,7 @@ function page() {
     const caught = armed && o && grab(url, o.method, o.body);
     if (caught) return caught;
     const go = () => realFetch.apply(this, arguments);
-    if (linked.size && o && /^post$/i.test(o.method || '') && /\/api\/v3\/topics(\/[^/]+)?$/.test(new URL(url, location.href).pathname)) {
+    if (linked.size && o && target(url, o.method)) {
       let data;
       try { data = JSON.parse(o.body); } catch (e) { /* לא פוסט */ }
       if (data && linked.has(data.uuid)) {
@@ -780,16 +838,27 @@ function page() {
   };
   document.addEventListener('click', e => { if (e.isTrusted && e.target.closest && e.target.closest('.composer-submit')) armed = null; }, true);
 
+  const origs = new Map(); // עורך של פוסט קיים -> מה שהיה בפורום כשנפתח
+  // הפורום יכול להגביל את הזמן שמותר לערוך בו פוסט
+  const lastEdit = post => {
+    const d = W.ajaxify.data, sec = Number(d.postEditDuration);
+    return sec > 0 && post.timestamp && !(d.privileges && d.privileges.isAdminOrMod) ? Number(post.timestamp) + sec * 1000 : Infinity;
+  };
   function later(C, uuid, btn) {
     const link = linked.get(uuid);
     askTime(at => {
       const post = C.posts[uuid];
       if (!post || btn.disabled) return toast('העורך עסוק. נסה שוב');
+      const fix = post.action === 'posts.edit';
+      if (fix && at > lastEdit(post)) return toast(`בפורום הזה אפשר לערוך את הפוסט רק עד ${when(lastEdit(post))}, אז התיקון לא יתקבל בשעה שבחרת`, 12e3);
       const form = snap(btn.closest('.composer'));
-      armed = { uuid, take: async (route, sent) => {
+      armed = { uuid, fix, take: async (route, sent) => {
         const data = complete(sent, link);
         const mobile = ['xs', 'sm'].includes(C.bsEnvironment) || (W.ajaxify.data.template && W.ajaxify.data.template.compose);
-        try { await save(route, data, plain(data.title || post.title), at, link && link.id, form); } catch (e) { throw new Error(e.message === GONE ? GONE : 'התזמון נכשל, ודבר לא נשלח'); }
+        try {
+          const orig = fix ? (link && link.orig) || await origs.get(uuid) || await look(base, post.pid) : null;
+          await save(route, data, plain(data.title || post.title), at, link && link.id, form, orig);
+        } catch (e) { throw new Error(e.message === GONE ? GONE : 'התזמון נכשל, ודבר לא נשלח'); }
         linked.delete(uuid);
         // סוגרים את העורך בלי למחוק תמונות ממוזערות שהפוסט עוד צריך
         const T = await W.app.require('topicThumbs').catch(() => null) || {};
@@ -816,7 +885,11 @@ function page() {
         const uuid = el.dataset.uuid, post = C.posts[uuid];
         if (!post || el.dataset.nbLater) return;
         el.dataset.nbLater = '1';
-        if (post.action === 'posts.edit') return;
+        if (post.action === 'posts.edit') {
+          if (!/^\d+$/.test(post.pid)) return;
+          origs.set(uuid, look(base, post.pid).catch(() => null));
+          be('list').then(l => { if (!linked.has(uuid) && l.some(j => isEdit(j) && pidOf(j) === String(post.pid) && !['sent', 'editing'].includes(j.state))) toast('כבר מחכה תיקון לפוסט הזה. אפשר לפתוח אותו מרשימת הממתינים', 12e3); }).catch(() => {});
+        }
         el.querySelectorAll('.composer-submit').forEach(btn => {
           const go = e => { e.preventDefault(); later(C, uuid, btn); };
           const mark = () => h('i', { className: 'fa fa-fw fa-clock-o' });
