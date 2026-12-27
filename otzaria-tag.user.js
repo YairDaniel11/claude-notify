@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         תיוג מפתחי תוספים - פורום אוצריא
 // @namespace    otzaria-plugin-tag
-// @version      1.0
+// @version      1.1
 // @description  כותבים @ ושם של תוסף לאוצריא, והמפתח שלו מתויג
 // @match        https://otzaria.org/forum*
 // @run-at       document-idle
@@ -14,18 +14,18 @@
 // @updateURL    https://raw.githubusercontent.com/YairDaniel11/claude-notify/otzaria-tag/otzaria-tag.user.js
 // ==/UserScript==
 
+// אותו קובץ משמש גם כסקריפט טמפרמונקי וגם כתוסף לדפדפן.
 (() => {
 'use strict';
-const VERSION = '1.0';
+const VERSION = '1.1';
 const W = typeof unsafeWindow === 'undefined' ? window : unsafeWindow; // הדף עצמו
+const root0 = document.documentElement;
+if (!W.jQuery || root0.dataset.otzariaTag) return; // הסקריפט והתוסף מותקנים יחד: רק אחד פועל
+root0.dataset.otzariaTag = '1';
 const LIST = 'https://raw.githubusercontent.com/YairDaniel11/claude-notify/otzaria-tag/developers.txt';
 const EDIT = 'https://github.com/YairDaniel11/claude-notify/edit/otzaria-tag/developers.txt';
 const STALE = 3 * 3600e3;
-const BUILTIN = `# מי פיתח איזה תוסף לאוצריא. כל שורה: מזהה בחנות | שם התוסף | ניק בפורום | מקור
-# כמה מפתחים: פסיק בין הניקים. שם נוסף לאותו תוסף: סימן = אחרי השם.
-# את הניק כותבים כמו שהוא מופיע בפורום. שורה בלי ניק: המפתח עוד לא ידוע, ולא מתויג אף אחד.
-# ----- חסר ניק (בסוף השורה: מה שכתוב בחנות) -----
-6a01cd9954ae49eaed8dab2a | חנות תוספים | | בחנות: אוצריא
+const BUILTIN = `6a01cd9954ae49eaed8dab2a | חנות תוספים | | בחנות: אוצריא
 6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנות: Rivka-Or
 6b202f0331547d8d204e6050 | גלילה אוטומטית | | בחנות: חיים מנדלסון
 6b191aefa61995c401bc8021 | הספרייה שלי | | בחנות: חיים מנדלסון
@@ -59,7 +59,6 @@ const BUILTIN = `# מי פיתח איזה תוסף לאוצריא. כל שורה
 6ae396c2cf10ac6e58b7b4b0 | עורך ספרים | | בחנות: עורך ספרים
 6a73df35f839853ad1436c4e | גבולות הארץ | | בחנות: יהודי נודד; נושא 1878 של יאיר דניאל
 6a16035928bb0eda20a67f53 | שנים מקרא | | בחנות: מיתר33
-# ----- עם מפתח -----
 6a9342ce60ff32edf765ec31 | וורד לאוצריא = וורד | י. פל., נתנאל_26 | חנות; נושא 2297
 6a6069b8dd175558ae6e4071 | מרקר | מיכאלוש | חנות; נושא 2057
 6b153c1b749f0a2a342b0ef5 | סימניה ללימוד | לב טוב | חנות; נושא 3280
@@ -179,7 +178,10 @@ const parse = text => text.split(/\r?\n/).flatMap(line => {
   return [{ id, name: all[0], keys: all.map(n => norm(n).trim()).filter(k => k.length > 1), devs: nicks.split(',').map(x => x.trim().replace(/^@/, '')).filter(Boolean) }];
 }).filter(p => p.keys.length);
 let list = [];
-const saved = () => { try { return JSON.parse(GM_getValue('list')) || {}; } catch (e) { return {}; } };
+const gm = typeof GM_setValue === 'function';
+const KEY = 'otzaria-tag-list'; // בתוסף: עותק באחסון של הפורום בדפדפן
+const saved = () => { try { return JSON.parse(gm ? GM_getValue('list') : localStorage.getItem(KEY)) || {}; } catch (e) { return {}; } };
+const save = v => { try { if (gm) GM_setValue('list', v); else localStorage.setItem(KEY, v); } catch (e) { /* אין מקום: הרשימה בזיכרון */ } };
 const load = async force => {
   const s = saved();
   list = parse(s.v === VERSION ? s.text : BUILTIN);
@@ -190,7 +192,7 @@ const load = async force => {
     const fresh = parse(text);
     if (!fresh.length) return false;
     list = fresh;
-    GM_setValue('list', JSON.stringify({ v: VERSION, at: Date.now(), text }));
+    save(JSON.stringify({ v: VERSION, at: Date.now(), text }));
     return true;
   } catch (e) { return false; }
 };
@@ -355,7 +357,7 @@ const join = (ev, data) => {
     },
     template(x, term) {
       if (x.u) return people.template ? people.template(x.u, term) : esc(String(x.u));
-      return `<i class="fa fa-fw fa-puzzle-piece"></i> ${esc(x.p.name)} <small class="text-muted">${x.p.devs.length ? esc(x.p.devs.join(', ')) : 'המפתח לא ידוע'}</small>`;
+      return `<i class="fa fa-fw fa-puzzle-piece"></i> ${esc(x.p.name)} <small class="text-muted">· ${x.p.devs.length ? esc(x.p.devs.join(', ')) : 'המפתח לא ידוע'}</small>`;
     },
     replace(x) {
       if (x.u) return people.replace(x.u);
@@ -388,12 +390,13 @@ const onInput = e => {
   }
 };
 
-if (!W.jQuery) return;
 W.jQuery(W).on('composer:autocomplete:init', join);
 document.addEventListener('input', onInput, true);
+const refresh = async () => say(await load(true) ? `הרשימה התעדכנה: ${list.length} תוספים.` : 'אין גישה לרשימה בגיטהאב.');
+document.addEventListener('otzaria-tag:refresh', refresh); // מהחלונית של התוסף
 if (typeof GM_registerMenuCommand === 'function') {
   GM_registerMenuCommand('לעריכת רשימת המפתחים', () => W.open(EDIT, '_blank', 'noopener'));
-  GM_registerMenuCommand('לרענון הרשימה עכשיו', async () => say(await load(true) ? `הרשימה התעדכנה: ${list.length} תוספים.` : 'אין גישה לרשימה בגיטהאב.'));
+  GM_registerMenuCommand('לרענון הרשימה עכשיו', refresh);
 }
 load();
 })();
