@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.1
+// @version      1.1.1
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -293,7 +293,7 @@ function page() {
   const CLOCK = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></svg>';
   const NAME = 'פוסטים ממתינים לשליחה';
 
-  /* ----- האייקון: אחרון בסרגל הצד, גם אחרי כפתורים שסקריפטים אחרים מוסיפים ----- */
+  /* ----- האייקון: בסוף סרגל הצד. מוצב פעם אחת, אחרי המתנה קצרה לסקריפטים אחרים, ולא זז שוב ----- */
   const side = h('button', { className: 'side', type: 'button', title: NAME, ariaLabel: NAME, hidden: true, innerHTML: CLOCK, onclick: () => showList() }, h('b', { hidden: true }));
   root.append(side); // רק כשאין בפורום סרגל לשבת בו
   const icon = h('li', { className: 'nav-item nb-later-icon', title: NAME, innerHTML: `<a class="nav-link d-flex gap-2 justify-content-between align-items-center position-relative" href="#" role="button" aria-label="${NAME}">
@@ -303,24 +303,21 @@ function page() {
   icon.firstElementChild.addEventListener('click', e => { e.preventDefault(); showList(); });
   const shell = h('ul', { className: 'list-unstyled d-flex flex-column w-100 mt-2 mb-0 nb-later-shell' });
   const seen = x => x.getClientRects().length > 0;
-  let moves = 0, movedAt = 0;
+  let settled = false;
+  setTimeout(() => { settled = true; place(); }, 2500);
   function place() {
+    if (!settled) return;
     const menu = [...document.querySelectorAll('[id="logged-in-menu"]')].find(seen);
     side.hidden = !!menu;
-    if (!menu) return;
+    // כבר יושב בסרגל: לא נוגעים, גם אם נוסף אחריו כפתור אחר
+    if (!menu || menu.parentElement.contains(icon)) return;
     const bar = menu.closest('.sidebar');
     icon.classList.toggle('mx-2', !!bar);
     // יש סקריפטים שמוסיפים כפתור מתחת לרשימה ולא בתוכה
-    const below = !bar ? [] : [...menu.parentElement.children].filter(x => x !== shell && !x.matches('[data-widget-area]') &&
-      (menu.compareDocumentPosition(x) & 4) && seen(x) && (x.matches('a,button') || x.querySelector('a,button,[role="button"],i')));
-    const last = below.pop();
-    const right = last ? icon.parentElement === shell && last.nextElementSibling === shell : icon.parentElement === menu && menu.lastElementChild === icon;
-    if (!right) {
-      if (Date.now() - movedAt > 10e3) { moves = 0; movedAt = Date.now(); }
-      if (++moves > 6 && icon.isConnected) return; // לא מתחרים בלי סוף בסקריפט אחר
-      if (last) { shell.append(icon); last.after(shell); } else { menu.append(icon); shell.remove(); }
-    }
-    // כפתור צף של סקריפט אחר שיושב בדיוק עלינו: יורדים אל מתחתיו
+    const last = !bar ? null : [...menu.parentElement.children].filter(x => !x.matches('[data-widget-area]') &&
+      (menu.compareDocumentPosition(x) & 4) && seen(x) && (x.matches('a,button') || x.querySelector('a,button,[role="button"],i'))).pop();
+    if (last) { shell.append(icon); last.after(shell); } else { menu.append(icon); shell.remove(); }
+    // כפתור צף של סקריפט אחר שיושב בדיוק עלינו: מתייצבים מתחתיו
     icon.style.marginTop = '';
     for (let i = 0; i < 4; i++) {
       const a = icon.getBoundingClientRect();
