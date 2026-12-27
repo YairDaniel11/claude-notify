@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.5
+// @version      1.6
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -13,8 +13,8 @@
 // @grant        GM_setValue
 // @grant        GM_deleteValue
 // @grant        GM_listValues
-// @downloadURL  https://raw.githubusercontent.com/YairDaniel11/claude-notify/nodebb-later/later.user.js
-// @updateURL    https://raw.githubusercontent.com/YairDaniel11/claude-notify/nodebb-later/later.user.js
+// @downloadURL  https://raw.githubusercontent.com/YairDaniel11/nodebb-later/main/later.user.js
+// @updateURL    https://raw.githubusercontent.com/YairDaniel11/nodebb-later/main/later.user.js
 // ==/UserScript==
 
 // אותו קובץ משמש גם כסקריפט טמפרמונקי וגם כקובץ היחיד של התוסף.
@@ -165,26 +165,45 @@ async function look(base, pid, main) {
 const alike = (a, b) => a.content === b.content && (!a.main || (a.title === b.title && a.tags === b.tags));
 const wanted = j => ({ content: j.data.content.trim(), title: once(j.data.title).trim(), tags: tagsOf(j.data.tags) });
 
+// הפורום מבקש להמתין בין פוסט לפוסט, או עוד עסוק בקודם. מחזיר כמה, או 0 כשזה סירוב אחר
+const pauseOf = text => {
+  const t = String(text || '');
+  if (/already posting|already-posting|כבר (?:כותב|מפרס)/i.test(t)) return 10e3;
+  const m = /(\d+)\s*(second|minute|שני|דק)/i.exec(t);
+  return m && /once every|wait|פעם|המתי?ן|המתינו|להמתין/i.test(t) ? m[1] * (/minute|דק/i.test(m[2]) ? MIN : 1000) : 0;
+};
+const pauseText = ms => 'הפורום מבקש להמתין ' + (ms % MIN || !ms ? `${Math.round(ms / 1000)} שניות` : ms === MIN ? 'דקה' : `${ms / MIN} דקות`) + ' בין פוסט לפוסט. ממשיך לבד';
+
+/* ---------- התור: מי שהגיעה שעתו, או שנלחץ בו "שליחה עכשיו". יוצאים אחד אחרי השני ---------- */
+const isDue = (j, now) => j.state === 'sending' || (j.state === 'wait' && (!!j.push || j.at <= now));
+const queueOf = (jobs, now) => {
+  const rank = j => (j.state === 'sending' ? 0 : j.push ? 1 : 2), time = j => (j.push ? j.push.t : j.at);
+  return jobs.filter(j => isDue(j, now)).sort((a, b) => rank(a) - rank(b) || time(a) - time(b));
+};
+
 // מחזירה true אם באמת פנינו לפורום לשליחה
-async function run(base, id, manual) {
+async function run(base, id) {
   const now = Date.now();
-  let was;
+  let was, push;
   const job = await change(base, id, j => {
-    was = j.state;
+    push = j.push || null; // נלחץ "שליחה עכשיו"
+    was = push ? push.was : j.state;
     if (busy(j) || j.state === 'sent') return;
-    if (!manual) {
-      if (j.state !== 'sending' && (j.state !== 'wait' || j.at > now || j.hold > now)) return;
-      if (j.state === 'sending' && !j.tried && !j.at) return { ...j, state: 'held', lease: 0 };
-      if (j.state === 'wait' && now - j.at > LATE) return { ...j, state: 'late', note: '' };
+    if (j.state === 'sending') {
+      if (!j.tried && !j.at && !push) return { ...j, state: 'held', lease: 0 };
+    } else {
+      if ((!push && (j.state !== 'wait' || j.at > now)) || j.hold > now) return;
+      if (now - (push ? push.t : j.at) > LATE) return { ...j, state: j.at ? 'late' : 'held', push: null, note: '' };
     }
     return { ...j, state: 'sending', lease: now + 3 * MIN + Math.random() };
   });
   if (!job) return false;
+  const manual = !!push;
   if (job.state === 'held') return false;
   if (job.state === 'late') { tell(job); return false; }
 
   // רק מי שתפס את הרשומה רשאי לעדכן אותה
-  const put = p => change(base, id, j => (j.lease === job.lease ? { ...j, lease: 0, ...p } : undefined));
+  const put = p => change(base, id, j => (j.lease === job.lease ? { ...j, lease: 0, push: null, slow: 0, ...p } : undefined));
   const end = async p => { const j = await put(p); if (j) tell(j); };
   const back = was === 'sending' ? (job.tried ? 'sending' : job.at ? 'wait' : 'held') : was;
 
@@ -228,7 +247,7 @@ async function run(base, id, manual) {
 
   // נרשם לפני השליחה, כדי שניסיון שנקטע לא יישלח פעמיים
   const mine = await change(base, id, j =>
-    (j.lease === job.lease && j.lease - Date.now() > 90e3 ? { ...j, tried: Date.now(), ...(cur ? { orig: cur } : {}) } : undefined));
+    (j.lease === job.lease && j.lease - Date.now() > 90e3 ? { ...j, tried: Date.now(), push: null, ...(cur ? { orig: cur } : {}) } : undefined));
   if (!mine) return false;
   let res, body;
   try {
@@ -252,7 +271,10 @@ async function run(base, id, manual) {
     else await sent(base + (cur || job.data.tid ? `/post/${r.pid}` : `/topic/${r.slug || r.tid}`));
   } else if (res && res.status >= 400 && res.status < 500 && body && body.status) {
     // הפורום סירב, ובוודאות לא נשלח. ניסיון נוסף אחד אחרי 3 דקות
-    await again(body.status.message || 'הפורום סירב');
+    const pause = pauseOf(body.status.message);
+    // רק להמתין: חוזר לתור, ולא נחשב ניסיון שנכשל
+    if (pause) await put({ state: 'wait', tried: 0, push, slow: 1, gap: pause, hold: Date.now() + pause + 1500, note: pauseText(pause) });
+    else await again(body.status.message || 'הפורום סירב');
   } else {
     await new Promise(f => setTimeout(f, 4000));
     if (cur) {
@@ -277,10 +299,13 @@ async function tick(base) {
   for (const j of jobs) {
     if (j.state === 'editing' && now - j.seen > AWAY) await change(j.base, j.id, x => (x.state === 'editing' && x.seen === j.seen ? restore(x) : undefined));
   }
-  const due = jobs.filter(j => j.state === 'sending' || (j.state === 'wait' && j.at <= now)).sort((a, b) => a.at - b.at);
   // לכל היותר פוסט אחד לכל פורום בכל סיבוב, ולא צמוד לפוסט שלשונית אחרת שולחת או שלחה עכשיו
-  const did = new Set(jobs.filter(j => busy(j) || (j.state === 'sent' && now - j.sentAt < 12e3)).map(j => j.base));
+  const gap = {};
+  for (const j of jobs) if (j.gap) gap[j.base] = Math.max(gap[j.base] || 0, j.gap + 1500);
+  const did = new Set(jobs.filter(j => busy(j) || (j.slow && j.hold > now) || (j.state === 'sent' && now - j.sentAt < (gap[j.base] || 12e3))).map(j => j.base));
+  const due = queueOf(jobs, now);
   for (const j of due) if (!did.has(j.base) && await run(j.base, j.id)) did.add(j.base);
+  return due.some(j => did.has(j.base)); // התור זז: חוזרים בעוד רגע. אין חיבור וכדומה: בקצב הרגיל
 }
 
 const ops = {
@@ -293,22 +318,26 @@ const ops = {
     return { db: (await all(base)).some(j => j.id === id && same(j)), copy: !bk || !!v && same(JSON.parse(v).j) };
   },
   edit: (base, id, p) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : {
-    ...j, at: p.at, title: p.title, ...(p.orig ? { orig: p.orig } : {}), state: p.at ? 'wait' : 'held', note: '', tried: 0, again: 0, hold: 0,
+    ...j, at: p.at, title: p.title, ...(p.orig ? { orig: p.orig } : {}), state: p.at ? 'wait' : 'held', note: '', tried: 0, again: 0, hold: 0, push: null, slow: 0,
     data: { ...j.data, content: p.content, ...(j.data.tid ? {} : { title: p.title }) },
   })),
   // העורך המלא: תפיסה (וגם אות חיים), שחרור, תזמון מחדש, ושליחה רגילה מתוכו
-  hold: (base, id, by) => change(base, id, j => (busy(j) || j.state === 'sent' || (j.state === 'editing' && j.by !== by && Date.now() - j.seen < AWAY) ? undefined :
-    { ...j, state: 'editing', prev: j.state === 'editing' ? j.prev : { state: j.state === 'sending' ? 'unknown' : j.state }, by, seen: Date.now() })),
+  hold: (base, id, by) => change(base, id, ({ push, ...j }) => (busy(j) || j.state === 'sent' || (j.state === 'editing' && j.by !== by && Date.now() - j.seen < AWAY) ? undefined :
+    { ...j, state: 'editing', prev: j.state === 'editing' ? j.prev : { state: j.state === 'sending' ? 'unknown' : push ? push.was : j.state }, by, seen: Date.now() })),
   free: (base, id) => change(base, id, j => (j.state === 'editing' ? restore(j) : undefined)),
-  renew: (base, id, p) => change(base, id, ({ prev, seen, by, ...j }) => (busy(j) || j.state === 'sent' ? undefined : { ...j, ...p, note: '', tried: 0, again: 0, hold: 0 })),
-  leave: (base, id, data) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : { ...j, data, state: 'sending', tried: Date.now(), lease: Date.now() + 3 * MIN })),
+  renew: (base, id, p) => change(base, id, ({ prev, seen, by, ...j }) => (busy(j) || j.state === 'sent' ? undefined : { ...j, ...p, note: '', tried: 0, again: 0, hold: 0, push: null, slow: 0 })),
+  leave: (base, id, data) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : { ...j, data, push: null, state: 'sending', tried: Date.now(), lease: Date.now() + 3 * MIN })),
   left: (base, id, how, url) => change(base, id, j => {
     if (j.state === 'sent') return undefined;
     if (how === 'sent') return { ...j, state: 'sent', url, note: '', sentAt: Date.now(), data: null, form: null, orig: null, lease: 0 };
     return { ...j, state: how === 'refused' && j.prev ? 'editing' : 'unknown', seen: Date.now(), tried: how === 'refused' ? 0 : j.tried, lease: 0, note: '' };
   }),
   del: (base, id) => change(base, id, j => (busy(j) ? undefined : null)),
-  now: async (base, id) => { await run(base, id, true); return true; },
+  // לא שולח בעצמו: נכנס לראש התור, כדי שלא ייצא צמוד לפוסט אחר
+  now: (base, id) => change(base, id, j => (busy(j) || ['sent', 'editing', 'moving'].includes(j.state) || j.push ? undefined : {
+    ...j, state: 'wait', note: '', again: 0, hold: j.slow ? j.hold : 0,
+    push: { t: Date.now(), was: j.state !== 'sending' || j.tried ? j.state : j.at ? 'wait' : 'held' },
+  })),
 };
 const said = j => ({
   sent: ['נשלח', j.note], failed: ['השליחה נכשלה', j.note], late: ['השעה עברה ולא נשלח', 'פתח את רשימת הממתינים'],
@@ -337,13 +366,17 @@ if (typeof document === 'undefined') {
   };
   chrome.notifications.onClicked.addListener(url => { chrome.tabs.create({ url }); chrome.notifications.clear(url); });
   let going = false;
-  const go = async () => { if (going) return; going = true; try { await heal().catch(() => {}); await tick(); } finally { going = false; await arm(); } };
+  const go = async () => {
+    if (going) return;
+    going = true;
+    try { for (let i = 0; i < 60; i++) { await heal().catch(() => {}); if (!await tick()) break; await new Promise(f => setTimeout(f, 3000)); } } finally { going = false; await arm(); }
+  };
   chrome.alarms.onAlarm.addListener(go);
   chrome.runtime.onStartup.addListener(go);
   chrome.runtime.onInstalled.addListener(go);
   chrome.runtime.onMessage.addListener((m, from, answer) => {
     if (from.id !== chrome.runtime.id || !Object.hasOwn(ops, m.op) || new URL(m.base).origin !== new URL(from.url).origin) return;
-    ops[m.op](m.base, ...m.args).then(async ok => { if (m.op !== 'list') await arm(); answer({ ok }); }, e => answer({ err: String(e) }));
+    ops[m.op](m.base, ...m.args).then(async ok => { if (m.op !== 'list') await arm(); answer({ ok }); if (m.op === 'now') go(); }, e => answer({ err: String(e) }));
     return true;
   });
   return;
@@ -597,8 +630,17 @@ function page() {
       try { await fn(b); } catch (x) { toast(x.message); }
       b.disabled = false;
     } });
+    // הגיעה שעתם: יוצאים לבד. מי שהפורום סירב לו מחכה לניסיון הבא, ולא בתור
+    const line1 = queueOf(jobs, Date.now()).filter(j => j.slow || !(j.hold > Date.now()));
+    const turn = j => {
+      const i = line1.indexOf(j);
+      if (j.state === 'sending') return 'בשליחה עכשיו';
+      if (i < 0) return j.state === 'wait' && j.hold > Date.now() ? `ינסה שוב לבד ב-${clock(j.hold)}` : '';
+      if (j.note) return 'מחכה, ויוצא לבד';
+      return i === 0 ? 'הבא בתור, יוצא לבד בעוד רגע' : `מספר ${i + 1} בתור, יוצא לבד`;
+    };
     const line = (j, shut) => {
-      const state = { editing: 'פתוח בעורך. לא יישלח עד שתתזמן שוב או תסגור את העורך', sending: 'בשליחה', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת', changed: 'הפוסט השתנה בפורום אחרי שתזמנת, ולכן התיקון לא נשלח' }[j.state] || (j.state === 'wait' && j.at <= Date.now() ? 'ממתין לשליחה' : '');
+      const state = { editing: 'פתוח בעורך. לא יישלח עד שתתזמן שוב או תסגור את העורך', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת', changed: 'הפוסט השתנה בפורום אחרי שתזמנת, ולכן התיקון לא נשלח' }[j.state] || (shut === true ? '' : turn(j));
       const bad = BAD.includes(j.state), t = j.sentAt || j.at;
       const row = h('div', { className: 'row' });
       if (shut === true) row.hidden = true;
@@ -616,9 +658,9 @@ function page() {
           }, e => toast(e.message)), true)));
         }
         if (isEdit(j)) row.append(h('a', { className: 'b', href: `${base}/post/${pidOf(j)}`, target: '_blank', textContent: 'הפוסט בפורום' }));
-        row.append(act('עורך מלא ותמונות', () => full(j)), act(held ? 'עריכה' : 'עריכה ושינוי שעה', () => edit(j)), act('שליחה עכשיו', async b => {
+        row.append(act('עורך מלא ותמונות', () => full(j)), act(held ? 'עריכה' : 'עריכה ושינוי שעה', () => edit(j)), line1.includes(j) ? '' : act('שליחה עכשיו', async b => {
           if (j.state === 'changed' && !b.sure) { b.sure = true; b.classList.add('sure'); b.textContent = 'להחליף את מה שבפורום?'; return; }
-          b.textContent = 'שולח'; await be('now', j.id); await refresh(); }),
+          b.textContent = 'נכנס לתור'; await be('now', j.id); await refresh(); safeBeat(); }),
           act('ביטול', async b => {
             if (!b.sure) { b.sure = true; b.classList.add('sure'); b.textContent = 'לבטל ולמחוק את הטקסט?'; return; }
             if (!await be('del', j.id)) toast('כבר בשליחה, אי אפשר לבטל');
@@ -631,12 +673,12 @@ function page() {
           state || j.note ? h('div', { className: 'state ' + (bad ? 'bad' : j.state === 'sent' ? 'good' : ''), textContent: [state, j.note].filter(Boolean).join('. ') }) : null, row));
     };
     const part = (name, list, shut) => (list.length ? [h('h3', { textContent: name }), ...list.map(j => line(j, shut))] : []);
-    const bad = jobs.filter(j => BAD.includes(j.state)), sent = jobs.filter(j => j.state === 'sent').reverse(), held = jobs.filter(j => j.state === 'held'), open = jobs.filter(j => !bad.includes(j) && !held.includes(j) && j.state !== 'sent');
+    const bad = jobs.filter(j => BAD.includes(j.state)), sent = jobs.filter(j => j.state === 'sent').reverse(), held = jobs.filter(j => j.state === 'held'), open = jobs.filter(j => !bad.includes(j) && !held.includes(j) && !line1.includes(j) && j.state !== 'sent');
     const at = p.querySelector('.body') ? p.querySelector('.body').scrollTop : 0;
-    const body = h('div', { className: 'body' }, ...part('דורשים החלטה שלך', bad), ...part('מתוזמנים', open), ...part('בלי שעה, יישלחו רק כשתבחר', held), ...part('נשלחו', sent),
+    const body = h('div', { className: 'body' }, ...part('דורשים החלטה שלך', bad), ...part(line1.length > 1 ? 'יוצאים עכשיו לבד, אחד אחרי השני' : 'יוצא עכשיו לבד', line1), ...part('מתוזמנים', open), ...part('בלי שעה, יישלחו רק כשתבחר', held), ...part('נשלחו', sent),
       ...part('בגיבוי, חוזרים לרשימה בעוד רגע', early, true), ...part(W.app.user.uid > 0 ? 'נשמרו בחשבון אחר' : 'צריך להתחבר לפורום כדי שיישלחו', others, true),
       jobs.length + others.length + early.length ? null : h('div', { className: 'none', innerHTML: CLOCK }, h('b', { textContent: 'אין פוסטים ממתינים' }), 'בחץ שליד "שליחה" בוחרים "שליחה מאוחר יותר".'));
-    p.replaceChildren(head(p, 'ממתינים לשליחה', bad.length + open.length + held.length), body);
+    p.replaceChildren(head(p, 'ממתינים לשליחה', bad.length + line1.length + open.length + held.length), body);
     body.scrollTop = at;
   }
   function edit(j) {
@@ -941,14 +983,17 @@ function page() {
       for (const x of linked.values()) await be('hold', x.id, me);
       if (ext) await move();
       else {
+        const many = queueOf((await all(base)).filter(mine), Date.now()).length;
+        if (many > 1 && !told) toast(`${many} פוסטים יוצאים עכשיו לבד, אחד אחרי השני`, 12e3);
+        told = many > 1;
         for (const j of await all(base)) if (j.state === 'moving') await change(base, j.id, x => (x.state === 'moving' ? { ...calm(x), check: x.born || 1 } : undefined));
-        await tick(base);
+        moving = await tick(base);
       }
     } catch (e) { console.warn('nb-later', e); }
     refresh();
   };
-  let beating = false;
-  const safeBeat = async () => { if (beating) return; beating = true; try { await beat(); } finally { beating = false; } };
+  let beating = false, moving = false, told = false;
+  const safeBeat = async () => { if (beating) return; beating = true; moving = false; try { await beat(); } finally { beating = false; } if (moving) setTimeout(safeBeat, 3000); };
   setInterval(safeBeat, 15e3);
   W.addEventListener('resize', () => setTimeout(place, 300));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) safeBeat(); });

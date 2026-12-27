@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "שליחה מאוחר יותר - פורומי נודביבי",
-  "version": "1.5",
+  "version": "1.6",
   "minimum_chrome_version": "120",
   "permissions": ["alarms", "notifications", "storage"],
   "host_permissions": ["https://mitmachim.top/*", "https://otzaria.org/*", "https://diy-il.forum/*"],
