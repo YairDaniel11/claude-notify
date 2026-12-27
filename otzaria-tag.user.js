@@ -25,8 +25,7 @@ root0.dataset.otzariaTag = '1';
 const LIST = 'https://raw.githubusercontent.com/YairDaniel11/claude-notify/otzaria-tag/developers.txt';
 const EDIT = 'https://github.com/YairDaniel11/claude-notify/edit/otzaria-tag/developers.txt';
 const STALE = 3 * 3600e3;
-const BUILTIN = `6a01cd9954ae49eaed8dab2a | חנות תוספים | | בחנות: אוצריא
-6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנות: Rivka-Or
+const BUILTIN = `6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנות: Rivka-Or
 6b202f0331547d8d204e6050 | גלילה אוטומטית | | בחנות: חיים מנדלסון
 6b191aefa61995c401bc8021 | הספרייה שלי | | בחנות: חיים מנדלסון
 6aff4e5f478593343c5c5e35 | חידושים אישיים | | בחנות: חיים מנדלסון
@@ -164,7 +163,8 @@ const BUILTIN = `6a01cd9954ae49eaed8dab2a | חנות תוספים | | בחנות
 6b117b55749f0a2a342a33d7 | מקדש בתלת ממד | yoirchalk | חנות (yoir chalk)
 6a16035928bb0eda20a67f53 | שנים מקרא | מיתר 33 | חנות; נושא 1183
 6ac8e189c5408f26b6a7b362 | הדרנא | ביוס | נושא 2679
-6a73df35f839853ad1436c4e | גבולות הארץ | יאיר דניאל | תיוג זמני`;
+6a73df35f839853ad1436c4e | גבולות הארץ | יאיר דניאל | תיוג זמני
+6a01cd9954ae49eaed8dab2a | חנות תוספים = חנות התוספים | פלמנמוני | אושר ידנית`;
 
 /* ---------- הרשימה: מזהה | שם (= שם נוסף) | ניק, ניק | מקור ---------- */
 // בלי ניקוד, גרשיים ומקפים, כדי ש"בר-אילן" ו"בר אילן" יהיו אותו שם
