@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.2
+// @version      1.3
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
@@ -54,6 +54,11 @@ const busy = j => j.state === 'sending' && j.lease > Date.now();
 // פוסט שפתוח בעורך המלא מושהה. העורך נסגר, או שהלשונית נעלמה: חוזר למה שהיה, ואם השעה עברה בינתיים שואלים
 const AWAY = 4 * MIN;
 const restore = ({ prev, seen, by, ...j }) => ({ ...j, state: prev.state === 'wait' && j.at <= Date.now() ? 'late' : prev.state, note: '' });
+
+/* ---------- סוג הנושא: בפורומים האלה הוא תחילת הכותרת, "להורדה | הכותרת" ---------- */
+const typeOf = t => (/^\s*([^|]{1,40}?)\s+\|\s/.exec(t || '') || [])[1] || '';
+const bare = t => String(t || '').replace(/^\s*[^|]{1,40}?\s+\|\s+/, '');
+const once = t => { let x = String(t || ''); while (typeOf(x) && typeOf(bare(x)) === typeOf(x)) x = bare(x); return x; };
 
 /* ---------- שליחה ---------- */
 let tell = () => {};
@@ -108,7 +113,7 @@ async function run(base, id, manual) {
     return false;
   }
 
-  const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null });
+  const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null, form: null });
   const doubt = () => end({ state: 'unknown', note: '' });
   if (job.tried) { // ניסיון קודם נקטע: קודם בודקים אם הגיע
     const p = await find(job);
@@ -127,7 +132,7 @@ async function run(base, id, manual) {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json; charset=utf-8', 'x-csrf-token': cfg.csrf_token },
-      body: JSON.stringify(job.data),
+      body: JSON.stringify(job.data.title ? { ...job.data, title: once(job.data.title) } : job.data),
       signal: AbortSignal.timeout(MIN),
     });
     body = await res.json();
@@ -179,7 +184,7 @@ const ops = {
   leave: (base, id, data) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : { ...j, data, state: 'sending', tried: Date.now(), lease: Date.now() + 3 * MIN })),
   left: (base, id, how, url) => change(base, id, j => {
     if (j.state === 'sent') return undefined;
-    if (how === 'sent') return { ...j, state: 'sent', url, note: '', sentAt: Date.now(), data: null, lease: 0 };
+    if (how === 'sent') return { ...j, state: 'sent', url, note: '', sentAt: Date.now(), data: null, form: null, lease: 0 };
     return { ...j, state: how === 'refused' && j.prev ? 'editing' : 'unknown', seen: Date.now(), tried: how === 'refused' ? 0 : j.tried, lease: 0, note: '' };
   }),
   del: (base, id) => change(base, id, j => (busy(j) ? undefined : null)),
@@ -416,9 +421,9 @@ function page() {
   }
 
   const GONE = 'הגרסה הקודמת של הפוסט כבר נשלחה, ולכן השינוי לא נשמר';
-  const save = async (route, data, title, at, id) => {
+  const save = async (route, data, title, at, id, form) => {
     const { timestamp, ...rest } = data; // השעה שלנו קובעת
-    const it = { route, data: rest, title, at, state: at ? 'wait' : 'held' };
+    const it = { route, data: rest, form: form || null, title, at, state: at ? 'wait' : 'held' };
     if (id && (await be('list')).some(j => j.id === id)) {
       if (!await be('renew', id, it)) throw new Error(GONE);
     } else await be('add', { id: crypto.randomUUID(), uid: app.user.uid, slug: app.user.userslug, ...it });
@@ -514,6 +519,62 @@ function page() {
     }
   }
 
+  /* ----- שדות שהפורום או תוספים אחרים מוסיפים לעורך, כמו סוג הנושא ----- */
+  const SKIP = '.category-list-container,[component="category-selector"],.tags-container,.bootstrap-tagsinput,.formatting-bar,[component="composer/submit/container"],[component="composer/submit/options/container"],.quick-search-container,.mobile-navbar';
+  const words = x => x.textContent.replace(/\s+/g, ' ').trim();
+  const fields = el => [...el.querySelectorAll('select,input,[data-bs-toggle="dropdown"],[data-toggle="dropdown"],[role="combobox"]')]
+    .filter(x => !x.closest(SKIP) && !x.matches('.title,.handle,.tags,[type="file"],[type="button"],[type="submit"]') && !x.className.includes('nb-later'));
+  const keyOf = (x, uuid) => [x.tagName, x.name || (x.id || '').replace(uuid, '') || x.getAttribute('component') || ''].join('/');
+  const snap = el => {
+    const title = el.querySelector('input.title');
+    return { title: title ? title.value : '', fields: fields(el).map(x => ({ k: keyOf(x, el.dataset.uuid), tag: x.tagName, v: x.value || '', on: !!x.checked,
+      t: x.tagName === 'SELECT' ? (x.selectedOptions[0] ? words(x.selectedOptions[0]) : '') : words(x) })) };
+  };
+  const fire = x => { for (const t of ['input', 'change']) x.dispatchEvent(new Event(t, { bubbles: true })); };
+  const same = (x, f) => (x.tagName === 'SELECT' ? x.value === f.v : x.matches('[type="checkbox"],[type="radio"]') ? x.checked === f.on : x.tagName === 'INPUT' ? x.value === f.v : words(x) === f.t);
+  const clickable = (area, text) => [...area.querySelectorAll('a,button,li,label,option,[role="option"],[role="menuitem"],.dropdown-item')].filter(x => !x.closest(SKIP) && words(x) === text).pop();
+  // מחזיר את השדות למצבם. true כשהכול במקום
+  const refill = (el, saved) => {
+    const now = fields(el), used = new Set();
+    return saved.map((f, i) => {
+      const x = now.find(y => !used.has(y) && keyOf(y, el.dataset.uuid) === f.k) || (now.length === saved.length && now[i].tagName === f.tag ? now[i] : null);
+      if (!x) return false;
+      used.add(x);
+      if (same(x, f)) return true;
+      if (x.tagName === 'SELECT') {
+        const o = [...x.options].find(y => y.value === f.v) || [...x.options].find(y => words(y) === f.t);
+        if (o) { x.value = o.value; fire(x); }
+      } else if (x.matches('[type="checkbox"],[type="radio"]')) x.click();
+      else if (x.tagName === 'INPUT') { x.value = f.v; fire(x); } else {
+        const item = f.t && clickable(x.parentElement, f.t);
+        if (item) item.click();
+      }
+      return same(x, f);
+    }).every(Boolean);
+  };
+  const setType = (el, type) => {
+    for (const x of fields(el)) {
+      if (x.tagName !== 'SELECT') continue;
+      const o = [...x.options].find(y => words(y) === type || y.value === type);
+      if (o) { x.value = o.value; fire(x); return true; }
+    }
+    const item = clickable(el, type);
+    if (item) item.click();
+    return !!item;
+  };
+  // מה שהיה בפוסט המקורי ולא נמצא בבקשה החדשה, אלא אם המשתמש שינה בעצמו
+  const OURS = ['uuid', 'handle', 'title', 'content', 'thumb', 'cid', 'tid', 'toPid', 'tags', 'thumbs', 'timestamp', 'isQuestion'];
+  const complete = (data, link) => {
+    const out = { ...data };
+    if (link && !link.touched) {
+      for (const [k, v] of Object.entries(link.data)) if (!OURS.includes(k) && (out[k] === undefined || out[k] === null || out[k] === '')) out[k] = v;
+      const type = typeOf(link.data.title);
+      if (link.byControl && type && out.title && !typeOf(out.title)) out.title = `${type} | ${out.title}`;
+    }
+    if (out.title) out.title = once(out.title);
+    return out;
+  };
+
   /* ----- החזרה לעורך המלא של הפורום ----- */
   const linked = new Map(); // העורך הפתוח -> הפוסט הממתין
   const me = crypto.randomUUID();
@@ -531,12 +592,32 @@ function page() {
       else C.newReply({ tid: data.tid, toPid: data.toPid, title: j.title, body: data.content });
       const uuid = await wait(() => Object.keys(C.posts).find(u => !had.has(u) && String(C.posts[u][key]) === String(data[key])));
       if (!uuid) throw new Error('no composer');
-      linked.set(uuid, { id: j.id, at: j.at });
+      linked.set(uuid, { id: j.id, at: j.at, data });
       const el = await wait(() => document.querySelector(`.composer[data-uuid="${uuid}"][data-nb-later]`));
       if (!el) throw new Error('no composer');
       const text = el.querySelector('textarea'), title = el.querySelector('input.title');
       if (text.value !== data.content) { text.value = data.content; jQuery(text).trigger('input'); }
-      if (title && title.value !== data.title) title.value = data.title;
+      if (title) {
+        const type = typeOf(data.title), form = j.form;
+        // אחרי עריכה ברשימה הכותרת העדכנית היא זו שבפוסט, ולא זו שבתמונת המצב
+        const raw = form && typeOf(form.title) !== type ? bare(data.title) : data.title;
+        title.value = raw;
+        // השדות הנוספים עולים לפעמים רגע אחרי העורך
+        if (form && form.fields.length) for (let i = 0; i < 25 && !refill(el, form.fields); i++) await new Promise(f => setTimeout(f, 100));
+        title.value = raw;
+        const shown = form && fields(el).some(x => (x.tagName === 'SELECT' ? x.selectedOptions[0] && words(x.selectedOptions[0]) : words(x)) === type);
+        if (type && !shown) {
+          title.value = bare(data.title);
+          let found = false;
+          for (let i = 0; i < 25 && !found; i++) { found = setType(el, type); if (!found) await new Promise(f => setTimeout(f, 100)); }
+          if (!found) title.value = data.title; // אין בורר: הסוג נשאר גלוי בכותרת
+          else if (linked.has(uuid)) linked.get(uuid).byControl = true;
+        } else if (shown && linked.has(uuid)) linked.get(uuid).byControl = true;
+      }
+      const link = linked.get(uuid);
+      const mark = e => { if (link && e.isTrusted && e.target.closest && !e.target.closest(SKIP) && !e.target.matches('textarea,input.title')) link.touched = true; };
+      el.addEventListener('change', mark, true);
+      el.addEventListener('click', e => { if (e.target.closest && e.target.closest('.dropdown-item,option,[role="option"],label,li a')) mark(e); }, true);
       const ask = data.isQuestion && el.querySelector('[data-action="ask-as-question"]');
       if (ask && !ask.querySelector('.fa-circle-check')) ask.click();
       if (C.posts[uuid]) C.posts[uuid].modified = true;
@@ -585,7 +666,10 @@ function page() {
     if (linked.size && o && /^post$/i.test(o.method || '') && /\/api\/v3\/topics(\/[^/]+)?$/.test(new URL(url, location.href).pathname)) {
       let data;
       try { data = JSON.parse(o.body); } catch (e) { /* לא פוסט */ }
-      if (data && linked.has(data.uuid)) return direct(data.uuid, data, go);
+      if (data && linked.has(data.uuid)) {
+        const full = complete(data, linked.get(data.uuid));
+        return direct(data.uuid, full, () => realFetch.call(this, u, { ...o, body: JSON.stringify(full) }));
+      }
     }
     return go();
   };
@@ -603,9 +687,11 @@ function page() {
     askTime(at => {
       const post = C.posts[uuid];
       if (!post || btn.disabled) return toast('העורך עסוק. נסה שוב');
-      armed = { uuid, take: async (route, data) => {
+      const form = snap(btn.closest('.composer'));
+      armed = { uuid, take: async (route, sent) => {
+        const data = complete(sent, link);
         const mobile = ['xs', 'sm'].includes(C.bsEnvironment) || (ajaxify.data.template && ajaxify.data.template.compose);
-        try { await save(route, data, plain(data.title || post.title), at, link && link.id); } catch (e) { throw new Error(e.message === GONE ? GONE : 'התזמון נכשל, ודבר לא נשלח'); }
+        try { await save(route, data, plain(data.title || post.title), at, link && link.id, form); } catch (e) { throw new Error(e.message === GONE ? GONE : 'התזמון נכשל, ודבר לא נשלח'); }
         linked.delete(uuid);
         // סוגרים את העורך בלי למחוק תמונות ממוזערות שהפוסט עוד צריך
         const T = await app.require('topicThumbs').catch(() => null) || {};
