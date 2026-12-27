@@ -1,14 +1,18 @@
 // ==UserScript==
 // @name         שליחה מאוחר יותר - פורומי נודביבי
 // @namespace    nodebb-later
-// @version      1.3
+// @version      1.4
 // @description  תזמון נושאים ותגובות בפורום, עם רשימת ממתינים
 // @match        https://mitmachim.top/*
 // @match        https://otzaria.org/forum*
 // @match        https://diy-il.forum/*
 // @run-at       document-idle
 // @noframes
-// @grant        none
+// @grant        unsafeWindow
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
 // @downloadURL  https://raw.githubusercontent.com/YairDaniel11/claude-notify/nodebb-later/later.user.js
 // @updateURL    https://raw.githubusercontent.com/YairDaniel11/claude-notify/nodebb-later/later.user.js
 // ==/UserScript==
@@ -18,42 +22,106 @@
 'use strict';
 const MIN = 60e3;
 const LATE = 120 * MIN; // איחור גדול מזה: לא שולחים בלי לשאול
+// הדף עצמו (טמפרמונקי מריץ את הסקריפט ליד הדף, לא בתוכו). ברקע של התוסף אין דף
+const W = typeof document === 'undefined' ? null : typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+const http = (u, o) => (W ? W.fetch(u, o) : fetch(u, o));
 
 /* ---------- מחסן: כל שינוי הוא פעולה אחת שלמה, גם בין לשוניות ---------- */
 let opened;
 const db = () => opened || (opened = new Promise((ok, no) => {
   const r = indexedDB.open('nodebb-later', 1);
   r.onupgradeneeded = () => r.result.createObjectStore('jobs', { keyPath: 'id' });
-  r.onsuccess = () => ok(r.result);
+  r.onsuccess = () => {
+    const d = r.result;
+    d.onclose = () => { opened = null; }; // נתוני האתר נמחקו כשהדף פתוח
+    d.onversionchange = () => { opened = null; d.close(); };
+    ok(d);
+  };
   r.onerror = () => { opened = null; no(r.error); };
 }));
 const tx = async (mode, fn) => {
-  const d = await db();
+  let t;
+  try { t = (await db()).transaction('jobs', mode); } catch (e) { opened = null; t = (await db()).transaction('jobs', mode); }
   return new Promise((ok, no) => {
-    const t = d.transaction('jobs', mode);
     let out;
     fn(t.objectStore('jobs'), v => { out = v; });
     t.oncomplete = () => ok(out);
     t.onerror = t.onabort = () => no(t.error);
   });
 };
+const HOME = '#home';
 const all = base => tx('readonly', (s, ret) => {
-  s.getAll().onsuccess = e => ret(e.target.result.filter(j => !base || j.base === base));
+  s.getAll().onsuccess = e => ret(e.target.result.filter(j => j.id !== HOME && (!base || j.base === base)));
 });
 // fn מחזירה רשומה חדשה, null למחיקה, או undefined כשאין מה לשנות
-const change = (base, id, fn) => tx('readwrite', (s, ret) => {
-  s.get(id).onsuccess = e => {
-    const j = e.target.result;
-    const n = j && j.base === base ? fn(j) : undefined;
-    if (n === undefined) return ret(false);
-    if (n === null) s.delete(id); else s.put(n);
-    ret(n || true);
-  };
-});
+const change = async (base, id, fn) => {
+  let now;
+  const out = await tx('readwrite', (s, ret) => {
+    s.get(id).onsuccess = e => {
+      const j = e.target.result;
+      const n = j && j.base === base ? fn(j) : undefined;
+      if (n === undefined) return ret(false);
+      now = n;
+      if (n === null) s.delete(id); else s.put(n);
+      ret(n || true);
+    };
+  });
+  if (out) await copy(base, id, now);
+  return out;
+};
+const putNew = j => tx('readwrite', (s, ret) => { s.get(j.id).onsuccess = e => { if (!e.target.result) s.put(j); ret(!e.target.result); }; });
 const busy = j => j.state === 'sending' && j.lease > Date.now();
 // פוסט שפתוח בעורך המלא מושהה. העורך נסגר, או שהלשונית נעלמה: חוזר למה שהיה, ואם השעה עברה בינתיים שואלים
 const AWAY = 4 * MIN;
 const restore = ({ prev, seen, by, ...j }) => ({ ...j, state: prev.state === 'wait' && j.at <= Date.now() ? 'late' : prev.state, note: '' });
+
+/* ---------- גיבוי מחוץ לנתוני האתר: מחיקת נתוני האתר או ניתוק לא מעלימים פוסטים ---------- */
+const bk = typeof GM_setValue === 'function' ? {
+  all: async () => Object.fromEntries(GM_listValues().map(k => [k, GM_getValue(k)])),
+  get: async k => GM_getValue(k), set: async (k, v) => GM_setValue(k, v), del: async k => GM_deleteValue(k),
+} : !W && chrome.storage ? {
+  all: () => chrome.storage.local.get(null),
+  get: async k => (await chrome.storage.local.get(k))[k], set: (k, v) => chrome.storage.local.set({ [k]: v }), del: k => chrome.storage.local.remove(k),
+} : null;
+const slot = (base, id) => `job|${base}|${id}`;
+// סימן קבוע בתוך המחסן. אם הוא התחלף, המחסן נמחק מבחוץ. אם לא, רשומה שחסרה בו בוטלה בכוונה
+const home = () => tx('readwrite', (s, ret) => {
+  s.get(HOME).onsuccess = e => { const h = e.target.result || { id: HOME, base: '#', v: crypto.randomUUID() }; if (!e.target.result) s.put(h); ret(h.v); };
+});
+const copy = async (base, id, j) => {
+  if (!bk) return;
+  try { if (j) await bk.set(slot(base, id), JSON.stringify({ home: await home(), j })); else await bk.del(slot(base, id)); } catch (e) { console.warn('nb-later', e); }
+};
+const calm = j => {
+  if (j.state === 'editing') return restore(j);
+  const { was, ...rest } = j;
+  return j.state === 'moving' ? { ...rest, state: was } : rest;
+};
+const ALIVE = 75e3;
+// משווה בין המחסן לגיבוי. מחזיר מה ששוחזר, ומה שעוד מחכה כי אולי הוא פתוח בחלון אחר
+const heal = async base => {
+  const out = { back: [], soon: [] };
+  if (!bk) return out;
+  const mine = await home(), saved = await bk.all(), now = Date.now();
+  const here = new Map((await all(base)).map(j => [slot(j.base, j.id), j]));
+  for (const [k, v] of Object.entries(saved)) {
+    if (k.startsWith('on|') && now - v > 864e5) await bk.del(k);
+    if (!k.startsWith('job|') || here.has(k)) continue;
+    let x;
+    try { x = JSON.parse(v); } catch (e) { continue; }
+    if (base && x.j.base !== base) continue;
+    if (x.home === mine) { await bk.del(k); continue; }
+    if (W && now - (saved['on|' + x.home] || 0) < ALIVE) { out.soon.push(x.j); continue; }
+    // check: לפני שליחה בודקים שהפוסט לא נמצא כבר בפורום
+    const j = { ...calm(x.j), lease: 0, check: x.j.born || 1 };
+    if (j.state !== 'sent') j.note = j.note || 'שוחזר מהגיבוי';
+    if (await putNew(j)) out.back.push(j);
+    await copy(j.base, j.id, j);
+  }
+  for (const [k, j] of here) if (saved[k] !== JSON.stringify({ home: mine, j })) await copy(j.base, j.id, j);
+  if (here.size || out.back.length) await bk.set('on|' + mine, now);
+  return out;
+};
 
 /* ---------- סוג הנושא: בפורומים האלה הוא תחילת הכותרת, "להורדה | הכותרת" ---------- */
 const typeOf = t => (/^\s*([^|]{1,40}?)\s+\|\s/.exec(t || '') || [])[1] || '';
@@ -63,16 +131,16 @@ const once = t => { let x = String(t || ''); while (typeOf(x) && typeOf(bare(x))
 /* ---------- שליחה ---------- */
 let tell = () => {};
 const getJson = async url => {
-  const r = await fetch(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25e3) });
+  const r = await http(url, { credentials: 'include', cache: 'no-store', signal: AbortSignal.timeout(25e3) });
   if (!r.ok) throw new Error('http ' + r.status);
   return r.json();
 };
 
 // האם הפוסט כבר נמצא בפורום? פוסט, false, או null כשאי אפשר לדעת
-async function find(job) {
+async function find(job, since) {
   try {
     const list = await getJson(`${job.base}/api/user/${encodeURIComponent(job.slug)}/posts`);
-    const near = list.posts.filter(p => p.timestamp > job.tried - 10 * MIN &&
+    const near = list.posts.filter(p => p.timestamp > since - 10 * MIN &&
       (!job.data.tid || String(p.tid) === String(job.data.tid))).slice(0, 8);
     for (const p of near) {
       const raw = await getJson(`${job.base}/api/v3/posts/${p.pid}/raw`);
@@ -116,10 +184,16 @@ async function run(base, id, manual) {
   const sent = (url, note) => end({ state: 'sent', url, note: note || '', sentAt: Date.now(), data: null, form: null });
   const doubt = () => end({ state: 'unknown', note: '' });
   if (job.tried) { // ניסיון קודם נקטע: קודם בודקים אם הגיע
-    const p = await find(job);
+    const p = await find(job, job.tried);
     if (p) { await sent(`${base}/post/${p.pid}`); return false; }
     if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
     if (!(manual && was === 'unknown')) { await doubt(); return false; }
+  }
+
+  if (!job.tried && job.check) { // שוחזר מגיבוי: אולי כבר נשלח ממקום אחר
+    const p = await find(job, job.check);
+    if (p) { await sent(`${base}/post/${p.pid}`); return false; }
+    if (p === null) { await put({ state: back, note: 'לא הצלחתי לבדוק אם כבר נשלח' }); return false; }
   }
 
   // נרשם לפני השליחה, כדי שניסיון שנקטע לא יישלח פעמיים
@@ -128,7 +202,7 @@ async function run(base, id, manual) {
   if (!mine) return false;
   let res, body;
   try {
-    res = await fetch(base + '/api/v3' + job.route, {
+    res = await http(base + '/api/v3' + job.route, {
       method: 'POST',
       credentials: 'include',
       headers: { 'content-type': 'application/json; charset=utf-8', 'x-csrf-token': cfg.csrf_token },
@@ -148,7 +222,7 @@ async function run(base, id, manual) {
     else await end({ state: 'failed', tried: 0, note });
   } else {
     await new Promise(f => setTimeout(f, 4000));
-    const p = await find(mine);
+    const p = await find(mine, mine.tried);
     if (p) await sent(`${base}/post/${p.pid}`); else await doubt();
   }
   return true;
@@ -171,7 +245,13 @@ async function tick(base) {
 
 const ops = {
   list: base => all(base),
-  add: (base, job) => tx('readwrite', (s, ret) => { s.put({ ...job, base }); ret(true); }),
+  add: async (base, job) => { const j = { born: Date.now(), ...job, base }; if (await putNew(j)) await copy(base, j.id, j); return true; },
+  // קריאה חוזרת, לפני שאומרים "נשמר"
+  kept: async (base, id, at, content) => {
+    const same = j => !!j && j.at === at && j.data.content === content;
+    const v = bk && await bk.get(slot(base, id)).catch(() => null);
+    return { db: (await all(base)).some(j => j.id === id && same(j)), copy: !bk || !!v && same(JSON.parse(v).j) };
+  },
   edit: (base, id, p) => change(base, id, j => (busy(j) || j.state === 'sent' ? undefined : {
     ...j, at: p.at, title: p.title, state: p.at ? 'wait' : 'held', note: '', tried: 0, again: 0, hold: 0,
     data: { ...j.data, content: p.content, ...(j.data.tid ? {} : { title: p.title }) },
@@ -217,7 +297,7 @@ if (typeof document === 'undefined') {
   };
   chrome.notifications.onClicked.addListener(url => { chrome.tabs.create({ url }); chrome.notifications.clear(url); });
   let going = false;
-  const go = async () => { if (going) return; going = true; try { await tick(); } finally { going = false; await arm(); } };
+  const go = async () => { if (going) return; going = true; try { await heal().catch(() => {}); await tick(); } finally { going = false; await arm(); } };
   chrome.alarms.onAlarm.addListener(go);
   chrome.runtime.onStartup.addListener(go);
   chrome.runtime.onInstalled.addListener(go);
@@ -232,38 +312,41 @@ if (typeof document === 'undefined') {
 /* ---------- תוסף: גשר בין הדף לרקע ---------- */
 if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id && chrome.runtime.getManifest) {
   document.documentElement.dataset.nbLater = 'ext';
-  addEventListener('message', async e => {
-    if (e.source !== window || !e.data || e.data.nbLater !== 'ask') return;
+  W.addEventListener('message', async e => {
+    if (e.source !== W || !e.data || e.data.nbLater !== 'ask') return;
     let r;
     try { r = await chrome.runtime.sendMessage({ op: e.data.op, base: e.data.base, args: e.data.args }); } catch (x) { r = { err: 'התוסף עודכן. רענן את הדף' }; }
-    postMessage({ nbLater: 'answer', n: e.data.n, r: r || { err: 'אין תשובה מהתוסף' } }, location.origin);
+    W.postMessage({ nbLater: 'answer', n: e.data.n, r: r || { err: 'אין תשובה מהתוסף' } }, location.origin);
   });
   return;
 }
 
 /* ---------- הדף ---------- */
-if (window.__nbLater) return;
-window.__nbLater = true;
+if (W.__nbLater) { // התוסף כבר פועל בדף. הגיבוי של הסקריפט עובר דרך המחסן אל התוסף
+  if (bk) setTimeout(() => heal(location.origin + ((W.config && W.config.relative_path) || '')).catch(() => {}), 5000);
+  return;
+}
+W.__nbLater = true;
 let tries = 0;
 const boot = setInterval(() => {
-  if (window.config && window.app && app.user && app.require && window.jQuery && window.ajaxify) { clearInterval(boot); page(); } else if (++tries > 120) clearInterval(boot);
+  if (W.config && W.app && W.app.user && W.app.require && W.jQuery && W.ajaxify) { clearInterval(boot); page(); } else if (++tries > 120) clearInterval(boot);
 }, 500);
 
 function page() {
-  const base = location.origin + (config.relative_path || '');
+  const base = location.origin + (W.config.relative_path || '');
   const ext = document.documentElement.dataset.nbLater === 'ext';
   const waits = new Map();
   let n = 0;
   if (ext) {
-    addEventListener('message', e => {
-      if (e.source !== window || !e.data || e.data.nbLater !== 'answer') return;
+    W.addEventListener('message', e => {
+      if (e.source !== W || !e.data || e.data.nbLater !== 'answer') return;
       const w = waits.get(e.data.n); waits.delete(e.data.n);
       if (w) { if (e.data.r.err) w[1](new Error(e.data.r.err)); else w[0](e.data.r.ok); }
     });
   }
   const be = (op, ...args) => (!ext ? ops[op](base, ...args) : new Promise((ok, no) => {
     waits.set(++n, [ok, no]);
-    postMessage({ nbLater: 'ask', n, op, base, args }, location.origin);
+    W.postMessage({ nbLater: 'ask', n, op, base, args }, location.origin);
   }));
 
   /* ----- תצוגה ----- */
@@ -404,7 +487,7 @@ function page() {
   };
 
   function askTime(done, timed, before) {
-    if (!(app.user.uid > 0)) return toast('צריך להתחבר לפורום כדי לתזמן');
+    if (!(W.app.user.uid > 0)) return toast('צריך להתחבר לפורום כדי לתזמן');
     const d = dialog('small');
     const pick = t => { d.close(); done(t); };
     const quick = [8, 10, 13, 20].map(hour => { const x = new Date(); x.setHours(hour, 0, 0, 0); if (x <= Date.now()) x.setDate(x.getDate() + 1); return +x; }).sort((a, b) => a - b);
@@ -420,28 +503,39 @@ function page() {
     d.showModal();
   }
 
+  const NOCOPY = '. הגיבוי לא נשמר, אז שמור גם עותק של הטקסט';
   const GONE = 'הגרסה הקודמת של הפוסט כבר נשלחה, ולכן השינוי לא נשמר';
   const save = async (route, data, title, at, id, form) => {
     const { timestamp, ...rest } = data; // השעה שלנו קובעת
     const it = { route, data: rest, form: form || null, title, at, state: at ? 'wait' : 'held' };
+    let key = id;
     if (id && (await be('list')).some(j => j.id === id)) {
       if (!await be('renew', id, it)) throw new Error(GONE);
-    } else await be('add', { id: crypto.randomUUID(), uid: app.user.uid, slug: app.user.userslug, ...it });
-    toast(!at ? 'נשמר בלי שעה. הפוסט מחכה לך ברשימת הממתינים' : `נשמר. יישלח ${when(at)}${ext ? '. השאר את הדפדפן פתוח' : '. השאר את הלשונית הזאת פתוחה'}`);
-    if (at && !ext && window.Notification && Notification.permission === 'default') Notification.requestPermission();
+    } else await be('add', { id: (key = crypto.randomUUID()), uid: W.app.user.uid, slug: W.app.user.userslug, ...it });
+    const kept = await be('kept', key, at, rest.content);
+    if (!kept.db) throw new Error('not kept');
+    if (!ext && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    toast((!at ? 'נשמר בלי שעה. הפוסט מחכה לך ברשימת הממתינים' : `נשמר. יישלח ${when(at)}${ext ? '. השאר את הדפדפן פתוח' : '. השאר את הלשונית הזאת פתוחה'}`) + (kept.copy ? '' : NOCOPY));
+    if (at && !ext && W.Notification && W.Notification.permission === 'default') W.Notification.requestPermission();
     refresh();
   };
 
   /* ----- רשימת הממתינים ----- */
-  const mineOnly = async () => (await be('list')).filter(j => Number(j.uid) === Number(app.user.uid)).sort((a, b) => a.at - b.at);
+  let soon = []; // בגיבוי, עוד לא הוחזרו למחסן
+  const mine = j => Number(j.uid) === Number(W.app.user.uid);
+  // others: של חשבון אחר, או שאף אחד לא מחובר. מוצגים, כדי שלא ייראו כאילו נעלמו
+  const load = async () => {
+    const list = (await be('list')).sort((a, b) => a.at - b.at);
+    return { jobs: list.filter(mine), others: list.filter(j => !mine(j) && j.state !== 'sent'), soon: soon.filter(j => j.state !== 'sent' && !list.some(x => x.id === j.id)) };
+  };
   const BAD = ['failed', 'late', 'unknown'];
   let panel, awake;
   async function refresh() {
-    let jobs;
-    try { jobs = await mineOnly(); } catch (e) { return; }
-    const open = jobs.filter(j => j.state !== 'sent');
-    badge(open.length, open.some(j => BAD.includes(j.state)));
-    if (panel && panel.isConnected && !panel.editing && panel.key !== JSON.stringify(jobs)) draw(jobs);
+    let got;
+    try { got = await load(); } catch (e) { return; }
+    const open = got.jobs.filter(j => j.state !== 'sent'), away = W.app.user.uid > 0 ? got.soon : [...got.soon, ...got.others];
+    badge(open.length + away.length, away.length > 0 || open.some(j => BAD.includes(j.state)));
+    if (panel && panel.isConnected && !panel.editing && panel.key !== JSON.stringify(got)) draw(got);
     // מבקש מהדפדפן לא להרדים את הלשונית כל עוד יש ממתינים
     if (!ext && navigator.locks) {
       const timed = open.some(j => j.state === 'wait' || j.state === 'sending');
@@ -451,27 +545,28 @@ function page() {
   }
   async function showList() {
     panel = dialog(); panel.showModal();
-    try { draw(await mineOnly()); } catch (e) { panel.append(e.message); }
+    try { draw(await load()); } catch (e) { panel.append(e.message); }
   }
-  function draw(jobs) {
-    const p = panel;
-    p.editing = false; p.key = JSON.stringify(jobs);
+  function draw(got) {
+    const p = panel, { jobs, others, soon: early } = got;
+    p.editing = false; p.key = JSON.stringify(got);
     const act = (text, fn, cls) => h('button', { type: 'button', textContent: text, className: 'b ' + (cls || ''), onclick: async e => {
       const b = e.currentTarget;
       b.disabled = true;
       try { await fn(b); } catch (x) { toast(x.message); }
       b.disabled = false;
     } });
-    const line = j => {
+    const line = (j, shut) => {
       const state = { editing: 'פתוח בעורך. לא יישלח עד שתתזמן שוב או תסגור את העורך', sending: 'בשליחה', sent: 'נשלח', failed: 'השליחה נכשלה', late: 'השעה עברה, והפוסט לא נשלח', unknown: 'לא ברור אם נשלח. בדוק בפורום לפני שליחה נוספת' }[j.state] || (j.state === 'wait' && j.at <= Date.now() ? 'ממתין לשליחה' : '');
       const bad = BAD.includes(j.state), t = j.sentAt || j.at;
       const row = h('div', { className: 'row' });
-      if (j.state === 'sent') {
+      if (shut === true) row.hidden = true;
+      else if (j.state === 'sent') {
         if (j.url) row.append(h('a', { className: 'b', href: j.url, textContent: 'פתיחה בפורום' }));
         row.append(act('הסרה מהרשימה', async () => { await be('del', j.id); await refresh(); }));
       } else if (j.state === 'editing') {
         const open = [...linked].find(([, x]) => x.id === j.id);
-        if (open) row.append(act('חזרה לעורך', async () => { p.close(); (await app.require('composer')).load(open[0]); }));
+        if (open) row.append(act('חזרה לעורך', async () => { p.close(); (await W.app.require('composer')).load(open[0]); }));
       } else if (!busy(j)) {
         const held = j.state === 'held';
         if (held) {
@@ -487,15 +582,16 @@ function page() {
           }, 'quiet'));
       }
       return h('div', { className: 'job' + (bad ? ' warn' : '') }, t ? h('div', { className: 'at' }, h('b', { textContent: clock(t) }), h('span', { textContent: date(t) })) : h('div', { className: 'at' }, h('span', { textContent: 'בלי שעה' })),
-        h('div', {}, h('div', { className: 'kind', textContent: j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא' }), h('div', { className: 'title', textContent: j.title }),
-          j.data && h('div', { className: 'text', textContent: clean(j.data.content) }),
+        h('div', {}, h('div', { className: 'kind', textContent: (j.route === '/topics' ? 'נושא חדש' : 'תגובה בנושא') + (shut === true ? ', בחשבון ' + j.slug : '') }), h('div', { className: 'title', textContent: j.title }),
+          j.data && shut !== true && h('div', { className: 'text', textContent: clean(j.data.content) }),
           state || j.note ? h('div', { className: 'state ' + (bad ? 'bad' : j.state === 'sent' ? 'good' : ''), textContent: [state, j.note].filter(Boolean).join('. ') }) : null, row));
     };
-    const part = (name, list) => (list.length ? [h('h3', { textContent: name }), ...list.map(line)] : []);
+    const part = (name, list, shut) => (list.length ? [h('h3', { textContent: name }), ...list.map(j => line(j, shut))] : []);
     const bad = jobs.filter(j => BAD.includes(j.state)), sent = jobs.filter(j => j.state === 'sent').reverse(), held = jobs.filter(j => j.state === 'held'), open = jobs.filter(j => !bad.includes(j) && !held.includes(j) && j.state !== 'sent');
     const at = p.querySelector('.body') ? p.querySelector('.body').scrollTop : 0;
     const body = h('div', { className: 'body' }, ...part('דורשים החלטה שלך', bad), ...part('מתוזמנים', open), ...part('בלי שעה, יישלחו רק כשתבחר', held), ...part('נשלחו', sent),
-      jobs.length ? null : h('div', { className: 'none', innerHTML: CLOCK }, h('b', { textContent: 'אין פוסטים ממתינים' }), 'בחץ שליד "שליחה" בוחרים "שליחה מאוחר יותר".'));
+      ...part('בגיבוי, חוזרים לרשימה בעוד רגע', early, true), ...part(W.app.user.uid > 0 ? 'נשמרו בחשבון אחר' : 'צריך להתחבר לפורום כדי שיישלחו', others, true),
+      jobs.length + others.length + early.length ? null : h('div', { className: 'none', innerHTML: CLOCK }, h('b', { textContent: 'אין פוסטים ממתינים' }), 'בחץ שליד "שליחה" בוחרים "שליחה מאוחר יותר".'));
     p.replaceChildren(head(p, 'ממתינים לשליחה', bad.length + open.length + held.length), body);
     body.scrollTop = at;
   }
@@ -514,7 +610,9 @@ function page() {
       if (!text.value.trim() || !title.value.trim()) return toast('הכותרת או התוכן ריקים');
       try {
         if (!await be('edit', j.id, { at, title: title.value.trim(), content: text.value })) return toast('הפוסט כבר נשלח או בשליחה, והשינוי לא נשמר');
-        toast(at ? 'נשמר. יישלח ' + when(at) : 'נשמר בלי שעה'); p.editing = false; await refresh();
+        const kept = await be('kept', j.id, at, text.value);
+        if (!kept.db) return toast('השמירה נכשלה. העתק את הטקסט ונסה שוב');
+        toast((at ? 'נשמר. יישלח ' + when(at) : 'נשמר בלי שעה') + (kept.copy ? '' : NOCOPY)); p.editing = false; await refresh();
       } catch (e) { toast(e.message); }
     }
   }
@@ -579,7 +677,7 @@ function page() {
   const linked = new Map(); // העורך הפתוח -> הפוסט הממתין
   const me = crypto.randomUUID();
   async function full(j) {
-    const C = await app.require('composer');
+    const C = await W.app.require('composer');
     const { data } = j, isTopic = j.route === '/topics';
     const key = isTopic ? 'cid' : 'tid';
     if (Object.values(C.posts).some(x => x && x[key] !== undefined && String(x[key]) === String(data[key]))) return toast('יש כבר עורך פתוח באותו מקום. שלח או סגור אותו קודם');
@@ -596,7 +694,7 @@ function page() {
       const el = await wait(() => document.querySelector(`.composer[data-uuid="${uuid}"][data-nb-later]`));
       if (!el) throw new Error('no composer');
       const text = el.querySelector('textarea'), title = el.querySelector('input.title');
-      if (text.value !== data.content) { text.value = data.content; jQuery(text).trigger('input'); }
+      if (text.value !== data.content) { text.value = data.content; W.jQuery(text).trigger('input'); }
       if (title) {
         const type = typeOf(data.title), form = j.form;
         // אחרי עריכה ברשימה הכותרת העדכנית היא זו שבפוסט, ולא זו שבתמונת המצב
@@ -629,8 +727,8 @@ function page() {
     refresh();
   }
   const letGo = async uuid => { const x = linked.get(uuid); if (!x) return; linked.delete(uuid); await be('free', x.id); refresh(); };
-  jQuery(window).on('action:composer.discard', (e, d) => { if (d) letGo(d.post_uuid); });
-  addEventListener('pagehide', () => { for (const x of linked.values()) be('free', x.id); });
+  W.jQuery(W).on('action:composer.discard', (e, d) => { if (d) letGo(d.post_uuid); });
+  W.addEventListener('pagehide', () => { for (const x of linked.values()) be('free', x.id); });
   // שליחה רגילה מתוך העורך: הרשומה הממתינה מסומנת לפני הבקשה, כדי שלא יישלח פעמיים
   const direct = async (uuid, data, go) => {
     const { id } = linked.get(uuid);
@@ -657,8 +755,8 @@ function page() {
     const { take } = armed; armed = null;
     return take(m[1], data);
   };
-  const realFetch = window.fetch;
-  window.fetch = function (u, o) {
+  const realFetch = W.fetch;
+  W.fetch = function (u, o) {
     const url = String((u && u.url) || u);
     const caught = armed && o && grab(url, o.method, o.body);
     if (caught) return caught;
@@ -673,8 +771,8 @@ function page() {
     }
     return go();
   };
-  const realAjax = jQuery.ajax; // גרסה 2 של נודביבי
-  jQuery.ajax = function (o) {
+  const realAjax = W.jQuery.ajax; // גרסה 2 של נודביבי
+  W.jQuery.ajax = function (o) {
     const p = armed && o && typeof o === 'object' && grab(o.url, o.method || o.type, o.data);
     if (!p) return realAjax.apply(this, arguments);
     const x = { done: () => x, fail: f => { p.catch(e => f({ responseJSON: { error: e.message } })); return x; } };
@@ -690,11 +788,11 @@ function page() {
       const form = snap(btn.closest('.composer'));
       armed = { uuid, take: async (route, sent) => {
         const data = complete(sent, link);
-        const mobile = ['xs', 'sm'].includes(C.bsEnvironment) || (ajaxify.data.template && ajaxify.data.template.compose);
+        const mobile = ['xs', 'sm'].includes(C.bsEnvironment) || (W.ajaxify.data.template && W.ajaxify.data.template.compose);
         try { await save(route, data, plain(data.title || post.title), at, link && link.id, form); } catch (e) { throw new Error(e.message === GONE ? GONE : 'התזמון נכשל, ודבר לא נשלח'); }
         linked.delete(uuid);
         // סוגרים את העורך בלי למחוק תמונות ממוזערות שהפוסט עוד צריך
-        const T = await app.require('topicThumbs').catch(() => null) || {};
+        const T = await W.app.require('topicThumbs').catch(() => null) || {};
         const del = T.deleteAll;
         try { T.deleteAll = () => {}; } catch (e) { /* גרסה אחרת */ }
         C.discard(uuid);
@@ -714,7 +812,7 @@ function page() {
   function decorate() {
     const boxes = document.querySelectorAll('.composer[data-uuid]:not([data-nb-later])');
     if (boxes.length) {
-      app.require('composer').then(C => boxes.forEach(el => {
+      W.app.require('composer').then(C => boxes.forEach(el => {
         const uuid = el.dataset.uuid, post = C.posts[uuid];
         if (!post || el.dataset.nbLater) return;
         el.dataset.nbLater = '1';
@@ -735,16 +833,16 @@ function page() {
     }
     // תיבת התגובה המהירה בתחתית נושא
     const qb = document.querySelector('[component="topic/quickreply/button"]:not([data-nb-later])');
-    if (qb && ajaxify.data.tid) {
+    if (qb && W.ajaxify.data.tid) {
       qb.dataset.nbLater = '1';
-      const { tid } = ajaxify.data;
-      const title = plain(ajaxify.data.titleRaw || ajaxify.data.title);
+      const { tid } = W.ajaxify.data;
+      const title = plain(W.ajaxify.data.titleRaw || W.ajaxify.data.title);
       qb.before(h('button', { type: 'button', className: 'btn btn-sm btn-primary nb-later-item', title: 'שליחה מאוחר יותר', onclick: () => {
         const text = document.querySelector('[component="topic/quickreply/text"]');
         const content = text.value.trimEnd();
-        if (content.trim().length < Math.max(1, Number(config.minimumPostLength))) return toast('התגובה קצרה מדי');
-        if (content.length > Number(config.maximumPostLength)) return toast('התגובה ארוכה מדי');
-        askTime(at => save('/topics/' + tid, { tid, content }, title, at).then(() => { text.value = ''; jQuery(text).trigger('keyup'); }, () => toast('התזמון נכשל, ודבר לא נשלח')));
+        if (content.trim().length < Math.max(1, Number(W.config.minimumPostLength))) return toast('התגובה קצרה מדי');
+        if (content.length > Number(W.config.maximumPostLength)) return toast('התגובה ארוכה מדי');
+        askTime(at => save('/topics/' + tid, { tid, content }, title, at).then(() => { text.value = ''; W.jQuery(text).trigger('keyup'); }, () => toast('התזמון נכשל, ודבר לא נשלח')));
       } }, h('i', { className: 'fa fa-fw fa-clock-o' })));
     }
   }
@@ -752,26 +850,45 @@ function page() {
   tell = j => {
     const [t, more] = said(j);
     toast(`${t}: ${j.title}${more ? '. ' + more : ''}`, 15e3);
-    if (window.Notification && Notification.permission === 'granted') { try { new Notification(t, { body: j.title }); } catch (e) { /* אין הודעות */ } }
+    if (W.Notification && W.Notification.permission === 'granted') { try { new W.Notification(t, { body: j.title }); } catch (e) { /* אין הודעות */ } }
   };
-  const move = async () => { // מי שעבר מהסקריפט לתוסף: הממתינים עוברים איתו
+  const move = async () => { // מי שעבר מהסקריפט לתוסף: הממתינים עוברים איתו, ונמחקים כאן רק אחרי שהגיעו
     for (const j of await all(base)) {
-      if (busy(j) || j.state === 'editing' || !await ops.del(base, j.id)) continue;
-      try { await be('add', j); } catch (e) { await ops.add(base, j); }
+      const m = j.state === 'moving' ? j : await change(base, j.id, x => (busy(x) || x.state === 'editing' ? undefined : { ...x, state: 'moving', was: x.state }));
+      if (!m) continue;
+      try { await be('add', calm(m)); } catch (e) { await change(base, j.id, x => (x.state === 'moving' ? calm(x) : undefined)); continue; }
+      await ops.del(base, j.id);
     }
   };
-  const beat = async () => { try { for (const x of linked.values()) await be('hold', x.id, me); if (ext) await move(); else await tick(base); } catch (e) { console.warn('nb-later', e); } refresh(); };
+  const beat = async () => {
+    try {
+      const got = await heal(base).catch(() => ({ back: [], soon: [] })); // תקלה בגיבוי לא עוצרת שליחה
+      soon = got.soon;
+      if (got.back.length) toast(got.back.length === 1 ? 'פוסט אחד שוחזר מהגיבוי' : `${got.back.length} פוסטים שוחזרו מהגיבוי`, 15e3);
+      for (const x of linked.values()) await be('hold', x.id, me);
+      if (ext) await move();
+      else {
+        for (const j of await all(base)) if (j.state === 'moving') await change(base, j.id, x => (x.state === 'moving' ? { ...calm(x), check: x.born || 1 } : undefined));
+        await tick(base);
+      }
+    } catch (e) { console.warn('nb-later', e); }
+    refresh();
+  };
   let beating = false;
   const safeBeat = async () => { if (beating) return; beating = true; try { await beat(); } finally { beating = false; } };
   setInterval(safeBeat, 15e3);
-  addEventListener('resize', () => setTimeout(place, 300));
+  W.addEventListener('resize', () => setTimeout(place, 300));
   document.addEventListener('visibilitychange', () => { if (!document.hidden) safeBeat(); });
-  safeBeat();
+  safeBeat().then(async () => {
+    if (W.app.user.uid > 0) return;
+    const n = (await be('list')).filter(j => j.state === 'wait').length;
+    if (n) toast(`${n === 1 ? 'פוסט אחד מחכה' : n + ' פוסטים מחכים'} לשליחה. צריך להתחבר לפורום כדי שיישלחו`, 15e3);
+  }).catch(() => {});
 
   /* ----- תצוגה, אחרי שהשליחה כבר פועלת ----- */
   const show = () => { for (const f of [place, decorate]) { try { f(); } catch (e) { console.warn('nb-later', e); } } };
-  let soon;
-  new MutationObserver(() => { if (!soon) soon = setTimeout(() => { soon = 0; show(); }, 200); }).observe(document.body, { childList: true, subtree: true });
+  let due;
+  new MutationObserver(() => { if (!due) due = setTimeout(() => { due = 0; show(); }, 200); }).observe(document.body, { childList: true, subtree: true });
   show();
 }
 })();
