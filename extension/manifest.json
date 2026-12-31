@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "תיוג מפתחי תוספים - פורום אוצריא",
   "description": "כותבים @ ושם של תוסף לאוצריא, והמפתח שלו מתויג",
-  "version": "1.1",
+  "version": "1.2",
   "minimum_chrome_version": "111",
   "action": { "default_title": "תיוג מפתחי תוספים", "default_popup": "popup.html" },
   "content_scripts": [

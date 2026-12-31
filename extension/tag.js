@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         תיוג מפתחי תוספים - פורום אוצריא
 // @namespace    otzaria-plugin-tag
-// @version      1.1
+// @version      1.2
 // @description  כותבים @ ושם של תוסף לאוצריא, והמפתח שלו מתויג
 // @match        https://otzaria.org/forum*
 // @run-at       document-idle
@@ -17,7 +17,7 @@
 // אותו קובץ משמש גם כסקריפט טמפרמונקי וגם כתוסף לדפדפן.
 (() => {
 'use strict';
-const VERSION = '1.1';
+const VERSION = '1.2';
 const W = typeof unsafeWindow === 'undefined' ? window : unsafeWindow; // הדף עצמו
 const root0 = document.documentElement;
 if (!W.jQuery || root0.dataset.otzariaTag) return; // הסקריפט והתוסף מותקנים יחד: רק אחד פועל
@@ -44,7 +44,6 @@ const BUILTIN = `6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנו
 6b27dbf29378dc6fd200a2f7 | בקיא ועקבי | | בחנות: Otzaria Smooth Reader
 6b2478f70d099b60a308834c | דורות הנבואה | | בחנות: דורות הנבואה
 6b1dce85a61995c401be56eb | כרטסת | | בחנות: יוסף
-6b0c79e4a2f0c9ab8cec09f0 | חישוב וסתות | | בחנות: Otzaria Community
 6b04871873254e78d662495c | עורך עלונים | | בחנות: bookeditor
 6af3b7b03d1fe1481c661b49 | ושננתם | | בחנות: ושננתם
 6af261e73d1fe1481c65a536 | לפי מחבר | | בחנות: משתמש אוצריא
@@ -144,7 +143,7 @@ const BUILTIN = `6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנו
 6a9746967357145774f910df | קטלוג הספרים | shishko | חנות; נושא 2431
 6a7c8f8e0fed41559660acd7 | ביוגרפיות+ | יאיר דניאל | חנות
 6a759687995edd3bf893afa4 | פרפראות לתנ״ך | צור | חנות; נושא 2144
-6a750599995edd3bf893ac50 | לוח לנשואים | צור | חנות; נושא 2141
+6a750599995edd3bf893ac50 | לוח לנשואים = מעקב וסתות | צור | חנות; נושא 2141
 6a671db1dd175558ae6f20ac | עינים למקרא | חד בדרא | חנות (Hadabadra); נושא 2200
 6a5e6031dd175558ae6dc00b | מקומות בתנ״ך+ | חד בדרא, נתנאל_26 | חנות
 6a5a22be770bde37d823b70c | יוצר דפי תפילה | יאיר | חנות; נושא 1932
@@ -164,7 +163,8 @@ const BUILTIN = `6b2ccbd3f912a85d8a814d32 | מחשבון לימוד | | בחנו
 6a16035928bb0eda20a67f53 | שנים מקרא | מיתר 33 | חנות; נושא 1183
 6ac8e189c5408f26b6a7b362 | הדרנא | ביוס | נושא 2679
 6a73df35f839853ad1436c4e | גבולות הארץ | יאיר דניאל | תיוג זמני
-6a01cd9954ae49eaed8dab2a | חנות תוספים = חנות התוספים | פלמנמוני | אושר ידנית`;
+6a01cd9954ae49eaed8dab2a | חנות תוספים = חנות התוספים | פלמנמוני | אושר ידנית
+6b0c79e4a2f0c9ab8cec09f0 | חישוב וסתות | הבל הבלים | כתב בפורום שהתוסף שלו`;
 
 /* ---------- הרשימה: מזהה | שם (= שם נוסף) | ניק, ניק | מקור ---------- */
 // בלי ניקוד, גרשיים ומקפים, כדי ש"בר-אילן" ו"בר אילן" יהיו אותו שם
@@ -316,7 +316,7 @@ const tag = async (el, start, old, plugin, typed) => {
 };
 
 /* ---------- הרשימה הנפתחת של הפורום: תוספים לצד אנשים ---------- */
-const TERM = /(^|[^\p{L}\d@])@([^\n@]{1,45})$/u;
+const TERM = /(^|[^\p{L}\d@])@([^\s@][^\n@]{0,44})$/u; // רווח מיד אחרי ה-@: כותבים את השם בלי לתייג
 const find = term => {
   const q = norm(term);
   if (q.trim().length < 2) return [];
@@ -375,7 +375,7 @@ const onInput = e => {
   const el = e.target;
   if (own || !el || el.tagName !== 'TEXTAREA' || !el.matches(FIELD)) return;
   if (!/^insert(Text|LineBreak|Paragraph|CompositionText)$/.test(e.inputType || '') || (e.data && e.data.length > 1 && e.inputType === 'insertText')) return;
-  const m = /(^|[^\p{L}\d@])@([^\n@]{2,45}\n?)$/u.exec(el.value.slice(0, el.selectionStart));
+  const m = /(^|[^\p{L}\d@])@([^\s@][^\n@]{1,44}\n?)$/u.exec(el.value.slice(0, el.selectionStart));
   if (!m) return;
   const t = m[2], start = m.index + m[1].length, whole = norm(t);
   for (let end = t.length - 1; end > 1; end--) {
